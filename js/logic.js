@@ -80,7 +80,7 @@
     { id: 'body', label: '인증기관(선급)', req: true, aliases: ['인증기관', '선급', '선급명', '선급사', '기관', '기관명', '발급기관', '인증처', '인증사', 'classificationsociety', 'society', 'class', 'certificationbody', 'body', 'issuer', 'issuedby'] },
     { id: 'kind', label: '인증 종류', req: true, aliases: ['인증종류', '인증구분', '인증명', '인증', '종류', '구분', '승인종류', '승인구분', '인증유형', 'certification', 'certificatetype', 'certtype', 'approvaltype', 'approval', 'scheme'] },
     { id: 'product', label: '제품(군)', req: false, aliases: ['제품', '제품군', '제품명', '품명', '대상제품', '적용제품', '품목', 'product', 'products', 'productgroup', 'item'] },
-    { id: 'model', label: '모델·형식', req: false, aliases: ['모델', '모델명', '형식', '형식명', '타입', '시리즈', 'model', 'models', 'type', 'typedesignation', 'series'] },
+    { id: 'model', label: '모델·형식', req: false, aliases: ['모델형식', '형식모델', '모델형식명', '모델', '모델명', '형식', '형식명', '타입', '시리즈', 'model', 'models', 'modeltype', 'type', 'typedesignation', 'series'] },
     { id: 'certNo', label: '인증서 번호', req: false, aliases: ['인증서번호', '인증번호', '증서번호', '인증서no', '인증no', '승인번호', 'certificateno', 'certificatenumber', 'certno', 'certnumber', 'certificate'] },
     { id: 'issued', label: '발급일', req: false, aliases: ['발급일', '발급일자', '발행일', '인증일', '취득일', '승인일', '발효일', 'issuedate', 'dateofissue', 'issued', 'issuedon'] },
     { id: 'expires', label: '만료일', req: true, aliases: ['만료일', '만료일자', '만료', '만기일', '만기', '유효기간', '유효기한', '유효일', '유효기간만료일', '인증만료일', 'validuntil', 'validto', 'validity', 'expirydate', 'expiry', 'expirationdate', 'expires', 'expiredate'] },
@@ -90,14 +90,25 @@
     { id: 'owner', label: '주관 부서', req: false, aliases: ['주관부서', '담당부서', '관리부서', '부서', '주관', 'dept', 'department', 'ownerdept'] },
     { id: 'person', label: '담당자', req: false, aliases: ['담당자', '담당', '관리자', '담당자명', 'pic', 'owner', 'personincharge', 'manager'] },
     { id: 'distributed', label: '배포일', req: false, aliases: ['배포일', '배포', '공유일', '배포일자', 'distributed', 'distributiondate'] },
+    { id: 'state', label: '운영 상태', req: false, aliases: ['운영상태', '인증상태', '유지상태', '유지여부', '운영여부', '사용여부', '유효여부', '런닝', '러닝', '런닝여부', '이력상태', '이력구분', 'running', 'lifecycle', 'certstatus', 'certificatestatus'] },
+    { id: 'stopReason', label: '중지 사유', req: false, aliases: ['중지사유', '중단사유', '폐기사유', '종료사유', '미갱신사유', '사유', 'reason', 'stopreason'] },
+    { id: 'stopDate', label: '중지일', req: false, aliases: ['중지일', '중지일자', '중단일', '폐기일', '폐기일자', '종료일', '종료일자', 'stopdate', 'stoppedon', 'withdrawndate'] },
     { id: 'note', label: '비고', req: false, aliases: ['비고', '메모', '특이사항', '참고', 'remark', 'remarks', 'note', 'notes', 'comment'] }
   ];
   var FIELD_BY_ID = {}; FIELDS.forEach(function (f) { FIELD_BY_ID[f.id] = f; });
 
-  function matchField(text) {
+  function exactField(text) {
     var n = norm(text);
     if (!n) return null;
     for (var i = 0; i < FIELDS.length; i++) if (FIELDS[i].aliases.indexOf(n) >= 0) return FIELDS[i].id;
+    return null;
+  }
+  function matchField(text) {
+    var n = norm(text);
+    if (!n) return null;
+    var ex = exactField(text);
+    if (ex) return ex;
+    if (/중지|폐기|중단/.test(n)) return /사유/.test(n) ? 'stopReason' : /일|date/.test(n) ? 'stopDate' : 'state';
     if (/리드타임|leadtime/.test(n)) return 'leadDays';
     if (/만료|만기|유효|expir|valid/.test(n)) return 'expires';
     if (/발급|발행|issue/.test(n)) return 'issued';
@@ -118,11 +129,16 @@
     aoa = aoa || [];
     var best = -1, bestScore = 0, bestMap = null, bestHeaders = null, bestDup = null, anyRow = 0, anyScore = 0;
     for (var r = 0; r < Math.min(aoa.length, 30); r++) {
-      var row = aoa[r] || [], map = {}, headers = [], dup = [];
+      var row = aoa[r] || [], map = {}, headers = [], dup = [], exact = {};
       for (var c = 0; c < row.length; c++) {
-        var t = str(row[c]), fid = matchField(t);
+        var t = str(row[c]), fid = matchField(t), ex = fid && exactField(t) === fid;
         headers.push(t);
-        if (fid) { if (map[fid] == null) map[fid] = c; else dup.push({ label: t, fid: fid }); }
+        if (!fid) continue;
+        // 정확히 같은 이름(별칭)의 열이 비슷한 이름(「신청 기한」 → 신청일)보다 먼저입니다 — 내보낸 엑셀을 다시 넣을 때
+        // 정확한 이름이 이긴 경우, 진 쪽(비슷한 이름일 뿐)은 알리지 않습니다 — 둘 다 정확하거나 둘 다 비슷할 때만 알림
+        if (map[fid] == null) { map[fid] = c; exact[fid] = ex; }
+        else if (ex && !exact[fid]) { map[fid] = c; exact[fid] = true; }
+        else if (ex || !exact[fid]) dup.push({ label: t, fid: fid });
       }
       var score = Object.keys(map).length;
       if (score > anyScore) { anyScore = score; anyRow = r; }
@@ -139,7 +155,7 @@
       out.headers.forEach(function (t, c) { var f = matchField(t); if (f && out.map[f] == null) out.map[f] = c; });
     } else {
       out.map = bestMap; out.headers = bestHeaders;
-      bestDup.forEach(function (d) { out.warnings.push('「' + d.label + '」 열이 ' + FIELD_BY_ID[d.fid].label + '(으)로 한 번 더 보입니다. 앞의 것(' + colName(out.map[d.fid]) + ')을 씁니다.'); });
+      bestDup.forEach(function (d) { out.warnings.push('「' + d.label + '」 열도 ' + FIELD_BY_ID[d.fid].label + '(으)로 보입니다. ' + colName(out.map[d.fid]) + ' 열(「' + out.headers[out.map[d.fid]] + '」)을 씁니다.'); });
     }
     if (overrides) Object.keys(overrides).forEach(function (fid) {
       if (!FIELD_BY_ID[fid]) return;
@@ -189,8 +205,18 @@
         body: str(cell(row, 'body')), kind: str(cell(row, 'kind')), product: str(cell(row, 'product')), model: str(cell(row, 'model')),
         certNo: str(cell(row, 'certNo')), issued: toISO(cell(row, 'issued')), expires: toISO(cell(row, 'expires')),
         stage: parseStage(cell(row, 'stage')), applied: toISO(cell(row, 'applied')), leadDays: null,
-        owner: str(cell(row, 'owner')), person: str(cell(row, 'person')), distributed: toISO(cell(row, 'distributed')), note: str(cell(row, 'note')), history: []
+        owner: str(cell(row, 'owner')), person: str(cell(row, 'person')), distributed: toISO(cell(row, 'distributed')), note: str(cell(row, 'note')), history: [],
+        state: '', stopReason: str(cell(row, 'stopReason')), stopDate: toISO(cell(row, 'stopDate')), pdf: null
       };
+      // 운영 상태: 「운영 상태」 열이 있으면 그 값, 없으면 진행 단계 칸의 분명한 말(중지·폐기·갱신됨 …)만 봅니다
+      var stRaw = cell(row, 'state'), stv = parseState(stRaw), given = !!stv;
+      if (!stv) { var fromStage = parseState(cell(row, 'stage'), true); if (fromStage) { stv = fromStage; given = true; rec.stage = 'none'; } }
+      if (str(stRaw) && !stv) out.warnings.push({ row: line, msg: '운영 상태 「' + str(stRaw) + '」을 알아보지 못해 「운영 중」으로 둡니다.' });
+      if (!stv && opts.history) stv = 'renewed';
+      rec.state = stv && stv !== 'renewed' ? stv : 'active';
+      rec.stateGiven = given;
+      rec.isHistory = stv === 'renewed' || (!!opts.history && rec.state !== 'active');
+      rec.histState = rec.isHistory ? stv : '';
       if (!rec.body && !rec.kind && !rec.product) { out.skipped++; continue; }
       if (!rec.expires) {
         var raw = cell(row, 'expires');
@@ -216,10 +242,12 @@
     (sheets || []).forEach(function (s) {
       var d = detectColumns(s.aoa);
       var sc = d.headerRow < 0 ? 0 : Object.keys(d.map).length * 10 + Math.min(9, (s.aoa.length - d.headerRow - 1) / 10);
+      if (isHistorySheet(s.name) && sc > 0) sc = 1;   // 이력 시트는 관리대장으로 고르지 않음(따로 읽음)
       if (sc > score) { score = sc; best = s; }
     });
     return best;
   }
+  function isHistorySheet(name) { return /이력|history|과거|지난/i.test(String(name || '')); }
   function headerSignature(det) { return det && det.headers ? det.headers.map(norm).join('|') : ''; }
 
   /* 같은 인증(기관·종류·제품·모델·번호가 같음)은 한 행 — 새 파일 값으로 고치되, 이 도구에서 바꾼 진행 단계·배포일·이력은 지킵니다 */
@@ -233,7 +261,9 @@
       if (stageIndex(old.stage) > stageIndex(r.stage)) nr.stage = old.stage;   // 진행 단계는 뒤로 가지 않음(되돌림은 「다음 주기로」에서)
       if (!r.distributed && old.distributed) nr.distributed = old.distributed;
       if (!r.applied && old.applied) nr.applied = old.applied;
-      nr.history = (old.history || []).concat(r.history || []);
+      nr.history = dedupeHistory((old.history || []).concat(r.history || []));
+      if (!r.stateGiven) { nr.state = old.state || 'active'; nr.stopReason = old.stopReason || ''; nr.stopDate = old.stopDate || ''; }
+      if (old.pdf && !r.pdf) nr.pdf = old.pdf;
       nr.id = old.id;
       byKey[k] = nr; stat.updated++;
     });
@@ -245,13 +275,172 @@
     var e = toISO(nw && nw.expires);
     if (!e) throw new Error('새 만료일을 날짜로 적어 주세요.');
     if (rec.expires && e <= rec.expires) throw new Error('새 만료일이 이전 만료일(' + rec.expires + ')보다 뒤여야 합니다.');
-    r.history = (r.history || []).concat([{ certNo: rec.certNo, issued: rec.issued, expires: rec.expires, applied: rec.applied || '', distributed: rec.distributed || '', closed: today }]);
+    r.history = sortHistory((r.history || []).concat([cleanHist({ certNo: rec.certNo, issued: rec.issued, expires: rec.expires, applied: rec.applied || '', distributed: rec.distributed || '', closed: today, state: 'renewed', src: 'renew', pdf: rec.pdf || null })]));
+    r.pdf = null;
     r.certNo = str(nw.certNo) || rec.certNo;
     r.issued = toISO(nw.issued) || today;
     r.expires = e;
     r.stage = 'none'; r.applied = ''; r.distributed = '';
     r.key = recordKey(r);
     return r;
+  }
+
+  /* ── 3-2. 운영 상태 · 모델·형식 묶음 · 이력 (2차, 2026-10-27) ─────────────
+     인증 한 건(record)은 「지금의 인증서」이고, 지난 인증서는 record.history 에 둡니다.
+     운영 상태: 운영 중(런닝) · 중지 · 만료 종료(갱신하지 않음) · 폐기 — 운영 중이 아니면 갱신 알림·일정에서 빠지고 이력에는 남습니다.
+     이력 한 줄의 상태에는 「갱신됨」(다음 인증서로 이어짐)이 더 있습니다. */
+  var STATES = [
+    { id: 'active', label: '운영 중' },
+    { id: 'stopped', label: '중지' },
+    { id: 'lapsed', label: '만료 종료' },
+    { id: 'withdrawn', label: '폐기' }
+  ];
+  var HIST_STATES = [{ id: 'renewed', label: '갱신됨' }].concat(STATES.slice(1)).concat([{ id: 'active', label: '운영 중' }]);
+  function stateLabel(id) { var all = STATES.concat(HIST_STATES); for (var i = 0; i < all.length; i++) if (all[i].id === id) return all[i].label; return '운영 중'; }
+  function isRunning(rec) { return !rec || !rec.state || rec.state === 'active'; }
+  /* strict: 진행 단계 칸에서 읽을 때 — 「만료」「종료」처럼 갱신 진행과 헷갈리는 말은 운영 상태로 보지 않음 */
+  function parseState(v, strict) {
+    var n = norm(v);
+    if (!n || n === '-') return '';
+    if (/갱신됨|갱신완료됨|이전인증서|구인증서|대체됨|교체됨|superseded|^renewed$|^replaced$|^history$|^이력$|^과거$/.test(n)) return 'renewed';
+    if (/폐기|철회|취소|단종|withdrawn|withdraw|cancel|revoked|discontinued|obsolete/.test(n)) return 'withdrawn';
+    if (/중지|중단|정지|보류|휴지|suspend|stopped|^stop$|onhold|^hold$|inactive|비운영|미운영/.test(n)) return 'stopped';
+    if (/미갱신|갱신안함|갱신하지않음|갱신포기|notrenewed/.test(n)) return 'lapsed';
+    if (strict) return '';
+    if (/만료종료|만료|종료|lapsed|^expired$|ended/.test(n)) return 'lapsed';
+    if (/운영|런닝|러닝|유효|사용|현행|진행중|^active$|running|^valid$|^live$|^y$|^o$/.test(n)) return 'active';
+    return '';
+  }
+  /* 모델·형식 묶음 키 — 띄어쓰기·대소문자·하이픈 모양(- ‐ – — − － _ ·)이 달라도 같은 키
+     「HC-100 계열」「hc100계열」「HC–100 계열」 → HC100계열. 빈칸·「-」·「없음」 은 키 없음('') */
+  function modelKey(model) {
+    var s = String(model == null ? '' : model);
+    if (s.normalize) s = s.normalize('NFKC');
+    s = s.toUpperCase().replace(/[\s\u00A0\u3000]+/g, '').replace(/[\-\u2010-\u2015\u2212\uFE58\uFE63\uFF0D_\u00B7\u30FB\u318D]/g, '');
+    return /^(|N\/?A|없음|해당없음|미정|미기재)$/.test(s) ? '' : s;
+  }
+  /* 같은 인증 줄 = 모델·형식 + 기관 + 종류(모델이 없으면 제품). 이력을 어느 인증에 붙일지 찾을 때 씁니다 */
+  function lineKey(r) { return (modelKey(r.model) || 'P:' + norm(r.product)) + '|' + norm(r.body) + '|' + norm(r.kind); }
+  function histKey(x) { return norm(x.certNo) + '|' + (x.expires || '') + '|' + (x.issued || ''); }
+  function cleanPdf(p) {
+    if (!p || typeof p !== 'object' || !str(p.id)) return null;
+    return { id: str(p.id), name: str(p.name) || '인증서.pdf', size: Math.max(0, Number(p.size) || 0), at: str(p.at) };
+  }
+  function cleanHist(x) {
+    x = x && typeof x === 'object' ? x : {};
+    var o = {
+      certNo: str(x.certNo), issued: toISO(x.issued), expires: toISO(x.expires), applied: toISO(x.applied), distributed: toISO(x.distributed), closed: toISO(x.closed),
+      state: HIST_STATES.some(function (h) { return h.id === x.state; }) ? x.state : 'renewed',
+      reason: str(x.reason), stopDate: toISO(x.stopDate), note: str(x.note), src: str(x.src) || 'manual', pdf: cleanPdf(x.pdf)
+    };
+    if (x.body) o.body = str(x.body);
+    o.id = str(x.id) || 'h' + hash(histKey(o) + '|' + o.state);
+    return o;
+  }
+  function sortHistory(list) {
+    return (list || []).slice().sort(function (a, b) { var x = a.expires || a.issued || '', y = b.expires || b.issued || ''; return x < y ? -1 : x > y ? 1 : 0; });
+  }
+  function dedupeHistory(list) {
+    var seen = {}, out = [];
+    (list || []).forEach(function (x) { var c = cleanHist(x), k = histKey(c); if (seen[k] != null) { if (c.pdf && !out[seen[k]].pdf) out[seen[k]].pdf = c.pdf; return; } seen[k] = out.length; out.push(c); });
+    return sortHistory(out);
+  }
+  /* 지난 인증서 한 줄 더하기 — 같은 번호·날짜가 이미 있거나 지금 인증서와 같으면 막습니다 */
+  function addHistory(rec, entry) {
+    var e = cleanHist(entry);
+    if (!e.expires && !e.issued) throw new Error('발급일이나 만료일 중 하나는 적어 주세요.');
+    if (e.issued && e.expires && e.issued > e.expires) throw new Error('발급일이 만료일보다 늦습니다.');
+    if (!e.certNo && !e.expires) throw new Error('인증서 번호나 만료일 중 하나는 적어 주세요.');
+    if (histKey(e) === histKey(rec)) throw new Error('지금 인증서와 같은 번호·날짜입니다.');
+    if ((rec.history || []).some(function (x) { return histKey(x) === histKey(e); })) throw new Error('같은 번호·날짜의 이력이 이미 있습니다.');
+    var r = JSON.parse(JSON.stringify(rec));
+    r.history = sortHistory((r.history || []).concat([e]));
+    return r;
+  }
+  /* 운영 상태 바꾸기 — 중지·만료 종료·폐기는 사유와 날짜(비우면 기준일)를 함께 남깁니다 */
+  function setState(rec, state, reason, date, today) {
+    if (!STATES.some(function (x) { return x.id === state; })) throw new Error('알 수 없는 운영 상태입니다.');
+    var r = JSON.parse(JSON.stringify(rec));
+    r.state = state;
+    if (state === 'active') { r.stopReason = ''; r.stopDate = ''; }
+    else { r.stopReason = str(reason); r.stopDate = toISO(date) || today; }
+    return r;
+  }
+  function stripImport(r) { delete r.isHistory; delete r.histState; delete r.stateGiven; return r; }
+  /* 이력 줄(이력 시트의 줄, 관리대장에서 「갱신됨」 등으로 적힌 줄)을 같은 인증 줄에 붙입니다.
+     붙일 인증이 없으면 그 줄들 가운데 가장 늦은 것을 인증 한 건으로 세우고(운영 상태는 그 줄의 상태, 「갱신됨」 이면 만료 종료) 나머지는 그 이력으로. */
+  function attachHistory(records, histRows) {
+    var recs = (records || []).slice(), stat = { attached: 0, created: 0, dup: 0 };
+    var byLine = {};
+    recs.forEach(function (r) { var k = lineKey(r); if (!byLine[k] || (r.expires || '') > (byLine[k].expires || '')) byLine[k] = r; });
+    var orphan = {}, order = [];
+    (histRows || []).forEach(function (h) {
+      var k = lineKey(h), t = byLine[k];
+      var e = cleanHist({ certNo: h.certNo, issued: h.issued, expires: h.expires, applied: h.applied, distributed: h.distributed, state: h.histState || 'renewed', reason: h.stopReason, stopDate: h.stopDate, note: h.note, src: 'import', pdf: h.pdf });
+      if (t) {
+        if (histKey(e) === histKey(t) || (t.history || []).some(function (x) { return histKey(x) === histKey(e); })) { stat.dup++; return; }
+        var i = recs.indexOf(t), n = JSON.parse(JSON.stringify(t));
+        n.history = sortHistory((n.history || []).concat([e]));
+        recs[i] = n; byLine[k] = n; stat.attached++;
+        return;
+      }
+      if (!orphan[k]) { orphan[k] = []; order.push(k); }
+      orphan[k].push(h);
+    });
+    order.forEach(function (k) {
+      var rows = orphan[k].slice().sort(function (a, b) { return (a.expires || '') < (b.expires || '') ? -1 : 1; });
+      var top = JSON.parse(JSON.stringify(rows[rows.length - 1]));
+      top.state = top.histState && top.histState !== 'renewed' ? top.histState : 'lapsed';
+      if (top.state === 'active') top.state = 'lapsed';
+      top.history = [];
+      stripImport(top);
+      top.key = recordKey(top); top.id = 'c' + hash(top.key);
+      var made = top;
+      rows.slice(0, -1).forEach(function (h) {
+        try { made = addHistory(made, { certNo: h.certNo, issued: h.issued, expires: h.expires, state: h.histState || 'renewed', reason: h.stopReason, stopDate: h.stopDate, note: h.note, src: 'import' }); stat.attached++; }
+        catch (e) { stat.dup++; }
+      });
+      recs.push(made); byLine[k] = made; stat.created++;
+    });
+    return { records: recs, stat: stat };
+  }
+  /* 모델·형식으로 묶기 — 묶음마다 인증(기관·종류별)과, 지금 인증서 + 지난 인증서를 한 줄로 늘어놓은 이력(최근 것이 위) */
+  function groupByModel(records, S, today) {
+    var map = {}, order = [];
+    (records || []).forEach(function (r) {
+      var k = modelKey(r.model) || '';
+      if (!map[k]) { map[k] = { key: k, names: {}, records: [] }; order.push(k); }
+      var nm = str(r.model) || '(모델·형식 없음)';
+      map[k].names[nm] = (map[k].names[nm] || 0) + 1;
+      map[k].records.push(r);
+    });
+    var out = order.map(function (k) {
+      var g = map[k], names = Object.keys(g.names).sort(function (a, b) { return g.names[b] - g.names[a] || (a < b ? -1 : 1); });
+      var ev = g.records.map(function (r) { return { rec: r, st: status(r, S, today) }; });
+      var entries = [];
+      g.records.forEach(function (r) {
+        entries.push({ rec: r, current: true, certNo: r.certNo, issued: r.issued, expires: r.expires, state: r.state || 'active', reason: r.stopReason || '', stopDate: r.stopDate || '', note: r.note || '', pdf: r.pdf || null });
+        (r.history || []).forEach(function (x) { entries.push({ rec: r, current: false, hist: x, certNo: x.certNo, issued: x.issued, expires: x.expires, state: x.state || 'renewed', reason: x.reason || '', stopDate: x.stopDate || '', note: x.note || '', pdf: x.pdf || null }); });
+      });
+      entries.sort(function (a, b) { var x = a.expires || a.issued || '', y = b.expires || b.issued || ''; return x > y ? -1 : x < y ? 1 : (a.current ? -1 : 1); });
+      var running = ev.filter(function (x) { return isRunning(x.rec); });
+      var worst = running.slice().sort(function (a, b) { return b.st.level - a.st.level; })[0] || null;
+      return {
+        key: k, label: k ? names[0] : '모델·형식 미기재', names: names, records: g.records, evaluated: ev, entries: entries,
+        running: running.length, stopped: g.records.length - running.length, histCount: entries.length - g.records.length,
+        pdfs: entries.filter(function (e) { return e.pdf; }).length, worst: worst ? worst.st : null
+      };
+    });
+    out.sort(function (a, b) { if (!a.key !== !b.key) return a.key ? -1 : 1; var la = a.worst ? a.worst.level : -2, lb = b.worst ? b.worst.level : -2; return lb - la || (a.label < b.label ? -1 : 1); });
+    return out;
+  }
+  var HISTORY_HEAD = ['모델·형식', '묶음 키', '인증기관', '인증 종류', '제품(군)', '인증서 번호', '발급일', '만료일', '이력 상태', '중지 사유', '중지일', '비고', '인증서 PDF'];
+  function historyRows(records) {
+    var rows = [];
+    (records || []).forEach(function (r) {
+      (r.history || []).forEach(function (x) { rows.push([r.model, modelKey(r.model), r.body, r.kind, r.product, x.certNo, x.issued, x.expires, stateLabel(x.state), x.reason, x.stopDate, x.note, x.pdf ? x.pdf.name : '']); });
+    });
+    return rows;
   }
 
   /* ── 4. 설정 ─────────────────────────────────────────────── */
@@ -385,9 +574,10 @@
     soon: { label: '준비 예정', level: 1 },
     ok: { label: '정상', level: 0 },
     done: { label: '완료', level: 0 },
-    nodate: { label: '날짜 확인', level: 4 }
+    nodate: { label: '날짜 확인', level: 4 },
+    inactive: { label: '중지·종료', level: -1 }
   };
-  var STATUS_ORDER = ['expired', 'late', 'urgent', 'nodate', 'distribute', 'active', 'soon', 'ok', 'done'];
+  var STATUS_ORDER = ['expired', 'late', 'urgent', 'nodate', 'distribute', 'active', 'soon', 'ok', 'done', 'inactive'];
   /* 단계별 기한: 준비 시작일까지 「준비 중」, 신청 기한까지 「신청 완료」, 피드백 시작일까지 「기관 심사·피드백」, 발급 목표일까지 「발급 완료」 */
   function milestones(p) {
     return [
@@ -399,6 +589,12 @@
   }
   function status(rec, S, today) {
     var mk = function (code, extra) { var o = { code: code, label: STATUS[code].label, level: STATUS[code].level }; Object.keys(extra || {}).forEach(function (k) { o[k] = extra[k]; }); return o; };
+    if (rec && !isRunning(rec)) {
+      var o0 = mk('inactive', { daysLeft: rec.expires ? daysBetween(today, rec.expires) : null, stage: stageIndex(rec.stage), next: null,
+        msg: stateLabel(rec.state) + (rec.stopDate ? ' (' + rec.stopDate + ')' : '') + (rec.stopReason ? ' — ' + rec.stopReason : '') + ' · 갱신 알림·일정에서 뺍니다.' });
+      o0.label = stateLabel(rec.state); o0.state = rec.state;
+      return o0;
+    }
     if (!rec || !rec.expires) return mk('nodate', { msg: '만료일이 없어 일정을 세울 수 없습니다.' });
     var p = plan(rec, S), si = stageIndex(rec.stage), left = daysBetween(today, rec.expires);
     var base = { plan: p, daysLeft: left, stage: si };
@@ -429,6 +625,7 @@
   /* 아직 끝나지 않은 일 가운데 「오늘 + 미리 보기 일수」 안에 날짜가 온 가장 최근 일 하나를 인증마다 고릅니다.
      같은 인증에 지난 일이 여럿이면 가장 최근 것만(메일이 같은 인증으로 넘치지 않게). */
   function pendingEvents(rec, S, today) {
+    if (!isRunning(rec)) return [];   // 중지·만료 종료·폐기는 갱신 알림 대상이 아님
     var p = plan(rec, S); if (!p) return [];
     var si = stageIndex(rec.stage), out = [];
     if (si === 4) {
@@ -745,6 +942,7 @@
     ev.forEach(function (x) { count[x.st.code]++; });
     var bodies = {}, order = [];
     ev.forEach(function (x) {
+      if (x.st.code === 'inactive') return;
       var b = x.rec.body || '기관 미상';
       if (!bodies[b]) { bodies[b] = { body: b, total: 0, attention: 0 }; order.push(b); }
       bodies[b].total++; if (x.st.level >= 3) bodies[b].attention++;
@@ -761,14 +959,16 @@
       var p = idx[x.st.plan.prepStart.slice(0, 7)]; if (p != null && stageIndex(x.rec.stage) < 1) months[p].prep++;
     });
     var sorted = ev.slice().sort(function (a, b) { return b.st.level - a.st.level || (a.rec.expires < b.rec.expires ? -1 : 1); });
-    return { list: sorted, count: count, bodies: order.map(function (b) { return bodies[b]; }), months: months, attention: sorted.filter(function (x) { return x.st.level >= 3; }) };
+    return { running: ev.length - count.inactive, list: sorted, count: count, bodies: order.map(function (b) { return bodies[b]; }), months: months, attention: sorted.filter(function (x) { return x.st.level >= 3; }) };
   }
-  var LEDGER_HEAD = ['인증기관', '인증 종류', '제품(군)', '모델·형식', '인증서 번호', '발급일', '만료일', '남은 날', '상태', '상태 설명', '진행 단계', '적용 리드타임 기준', '리드타임(일)', '준비 시작', '신청 기한', '피드백 시작', '발급 목표', '주관 부서', '담당자', '신청일', '배포일', '비고'];
+  /* 내보낸 엑셀을 그대로 다시 넣어도 읽히게: 「상태」 → 「상태 신호」(진행 단계와 겹치지 않게), 계획 날짜는 별칭이 아닌 이름 */
+  var LEDGER_HEAD = ['인증기관', '인증 종류', '제품(군)', '모델·형식', '인증서 번호', '발급일', '만료일', '남은 날', '상태 신호', '상태 설명', '진행 단계', '적용 일정 기준', '리드타임(일)', '준비 시작', '신청 기한', '피드백 시작', '발급 목표', '주관 부서', '담당자', '신청일', '배포일', '운영 상태', '중지 사유', '중지일', '묶음 키', '이력(건)', '인증서 PDF', '비고'];
   function ledgerRows(records, S, today) {
     return evaluate(records, S, today).map(function (x) {
       var r = x.rec, p = x.st.plan || {};
       return [r.body, r.kind, r.product, r.model, r.certNo, r.issued, r.expires, x.st.daysLeft == null ? '' : x.st.daysLeft, x.st.label, x.st.msg || '', stageLabel(r.stage),
-        (p.rule || '') + (p.custom ? ' (대장 값으로 맞춤)' : ''), p.lead || '', p.prepStart || '', p.applyDate || '', p.feedbackStart || '', p.targetIssue || '', r.owner, r.person, r.applied || '', r.distributed || '', r.note];
+        (p.rule || '') + (p.custom ? ' (대장 값으로 맞춤)' : ''), p.lead || '', p.prepStart || '', p.applyDate || '', p.feedbackStart || '', p.targetIssue || '', r.owner, r.person, r.applied || '', r.distributed || '',
+        stateLabel(r.state || 'active'), r.stopReason || '', r.stopDate || '', modelKey(r.model), (r.history || []).length, r.pdf ? r.pdf.name : '', r.note];
     });
   }
   /* 간트 창: 오늘 기준 앞 back 일, 뒤 months 개월 */
@@ -779,11 +979,19 @@
   function overlaps(a1, a2, b1, b2) { return a1 <= b2 && b1 <= a2; }
 
   /* ── 12. 저장 모양 ────────────────────────────────────────── */
-  function emptyDb() { return { v: 1, records: [], files: [], settings: defaultSettings(), flow: defaultFlow(), compare: { oldText: '', newText: '', oldName: '', newName: '', recId: '', answer: '' }, mask: true, maskCertNo: true, sample: false }; }
+  function emptyDb() { return { v: 2, records: [], files: [], settings: defaultSettings(), flow: defaultFlow(), compare: { oldText: '', newText: '', oldName: '', newName: '', recId: '', answer: '' }, mask: true, maskCertNo: true, sample: false }; }
   function restoreDb(o) {
     var d = emptyDb();
     if (!o || typeof o !== 'object') return d;
-    d.records = Array.isArray(o.records) ? o.records.filter(function (r) { return r && r.expires; }).map(function (r) { r.history = Array.isArray(r.history) ? r.history : []; r.stage = STAGES.some(function (s) { return s.id === r.stage; }) ? r.stage : 'none'; r.key = r.key || recordKey(r); r.id = r.id || 'c' + hash(r.key); return r; }) : [];
+    /* v1(1단계) → v2: 인증마다 운영 상태(없으면 운영 중)·중지 사유·중지일·PDF 칸을 더하고, 이력 줄에 id·상태(갱신됨)를 붙입니다. 값은 지우지 않습니다 */
+    d.records = Array.isArray(o.records) ? o.records.filter(function (r) { return r && r.expires; }).map(function (r) {
+      r.history = Array.isArray(r.history) ? sortHistory(r.history.filter(Boolean).map(cleanHist)) : [];
+      r.stage = STAGES.some(function (s) { return s.id === r.stage; }) ? r.stage : 'none';
+      r.state = STATES.some(function (s) { return s.id === r.state; }) ? r.state : 'active';
+      r.stopReason = str(r.stopReason); r.stopDate = toISO(r.stopDate); r.pdf = cleanPdf(r.pdf);
+      stripImport(r);
+      r.key = r.key || recordKey(r); r.id = r.id || 'c' + hash(r.key); return r;
+    }) : [];
     d.files = Array.isArray(o.files) ? o.files : [];
     d.settings = cleanSettings(o.settings);
     d.flow = cleanFlow(o.flow);
@@ -795,6 +1003,9 @@
   return {
     str: str, norm: norm, toISO: toISO, isAmbiguousDate: isAmbiguousDate, addDays: addDays, addYears: addYears, daysBetween: daysBetween, localToday: localToday, dLabel: dLabel, colName: colName,
     FIELDS: FIELDS, FIELD_BY_ID: FIELD_BY_ID, matchField: matchField, detectColumns: detectColumns, parseSheet: parseSheet, pickSheet: pickSheet, headerSignature: headerSignature,
+    STATES: STATES, HIST_STATES: HIST_STATES, stateLabel: stateLabel, isRunning: isRunning, parseState: parseState, modelKey: modelKey, lineKey: lineKey, histKey: histKey,
+    cleanHist: cleanHist, cleanPdf: cleanPdf, sortHistory: sortHistory, dedupeHistory: dedupeHistory, addHistory: addHistory, setState: setState, attachHistory: attachHistory, stripImport: stripImport,
+    groupByModel: groupByModel, HISTORY_HEAD: HISTORY_HEAD, historyRows: historyRows, isHistorySheet: isHistorySheet,
     STAGES: STAGES, stageIndex: stageIndex, stageLabel: stageLabel, parseStage: parseStage, recordKey: recordKey, mergeRecords: mergeRecords, renewRecord: renewRecord,
     PHASES: PHASES, EVENTS: EVENTS, defaultSettings: defaultSettings, cleanSettings: cleanSettings, kindRule: kindRule, bodyExtraDays: bodyExtraDays,
     plan: plan, STATUS: STATUS, STATUS_ORDER: STATUS_ORDER, status: status, statusLabel: statusLabel,

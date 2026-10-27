@@ -3,9 +3,10 @@
    뼈대(가져오기·열 연결·AI 패널·보고서 내보내기)는 data10-11 에서 가져왔습니다. */
 (function () {
   'use strict';
-  var L = window.CTLogic, S = window.CTStore, C = window.CTCharts, AIP = window.AIPanel, Sample = window.CTSample;
+  var L = window.CTLogic, S = window.CTStore, C = window.CTCharts, AIP = window.AIPanel, Sample = window.CTSample, P = window.CTPdfs;
   var db = S.loadDb();
-  var ui = { pending: [], errors: [], editId: '', renewId: '', gStatus: 'all', gBody: 'all', gMonths: 12, lStatus: 'all', lBody: 'all', report: 'status' };
+  var ui = { pending: [], errors: [], editId: '', renewId: '', gStatus: 'all', gBody: 'all', gMonths: 12, lStatus: 'all', lBody: 'all', report: 'status',
+    mState: 'all', mQuery: '', histFor: '', stateId: '', viewer: null, open: {} };
   var main = document.getElementById('main');
   if (window.pdfjsLib) window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
 
@@ -116,7 +117,29 @@
   function reparse(it) {
     var sh = it.sheets.filter(function (s) { return s.name === it.sheet; })[0];
     it.result = L.parseSheet(sh.aoa, { overrides: Object.keys(it.overrides).length ? it.overrides : null });
+    // 이름에 「이력」이 든 다른 시트는 지난 인증서·중지된 인증 목록으로 함께 읽습니다(2차)
+    it.hist = it.sheets.filter(function (x) { return x.name !== it.sheet && L.isHistorySheet(x.name); }).map(function (x) {
+      return { name: x.name, result: L.parseSheet(x.aoa, { history: true }) };
+    }).filter(function (x) { return x.result.det.headerRow >= 0 && !x.result.det.missing.length; });
   }
+  /* 가져온 파일들 → { records(인증), hist(이력 줄) } — 관리대장에서 「갱신됨」으로 적힌 줄과 이력 시트의 줄은 이력으로 */
+  function splitImport(items) {
+    var recs = [], hist = [];
+    items.forEach(function (it) {
+      it.result.records.forEach(function (r) { (r.isHistory ? hist : recs).push(r); });
+      (it.hist || []).forEach(function (x) { x.result.records.forEach(function (r) { (r.isHistory ? hist : recs).push(r); }); });
+    });
+    return { records: recs, hist: hist };
+  }
+  function combine(existing, items) {
+    var sp = splitImport(items);
+    var m = L.mergeRecords(existing, sp.records);
+    var a = L.attachHistory(m.records, sp.hist);
+    a.records.forEach(L.stripImport);
+    return { records: a.records, stat: { added: m.stat.added, updated: m.stat.updated, attached: a.stat.attached, created: a.stat.created, dup: a.stat.dup } };
+  }
+  function pdfIdsOf(rec) { var o = []; if (rec.pdf) o.push(rec.pdf.id); (rec.history || []).forEach(function (x) { if (x.pdf) o.push(x.pdf.id); }); return o; }
+  function allPdfIds() { var o = []; db.records.forEach(function (r) { o = o.concat(pdfIdsOf(r)); }); return o; }
   function handleFiles(list) {
     var files = Array.prototype.slice.call(list || []).filter(function (f) { return /\.(xlsx|xlsm|xls|csv)$/i.test(f.name); });
     if (!files.length) { toast('엑셀 파일(.xlsx·.xls·.csv)을 골라 주세요.', true); return; }
@@ -125,32 +148,33 @@
       .then(function () { render(); });
   }
   function commit(items) {
-    var all = [];
     items.forEach(function (it) {
-      all = all.concat(it.result.records);
       db.files.push({ name: it.name, sheet: it.sheet, rows: it.result.records.length, at: new Date().toISOString().slice(0, 16).replace('T', ' ') });
     });
-    if (db.sample) { db.records = []; db.sample = false; }
-    var m = L.mergeRecords(db.records, all);
+    if (db.sample) { P.del(allPdfIds()); db.records = []; db.sample = false; }
+    var m = combine(db.records, items);
     db.records = m.records;
     ui.pending = ui.pending.filter(function (p) { return items.indexOf(p) < 0; });
     save();
-    toast('반영했습니다 — 새 인증 ' + m.stat.added + '건, 고친 인증 ' + m.stat.updated + '건.');
+    toast('반영했습니다 — 새 인증 ' + (m.stat.added + m.stat.created) + '건, 고친 인증 ' + m.stat.updated + '건' + (m.stat.attached ? ', 붙인 이력 ' + m.stat.attached + '줄' : '') + (m.stat.dup ? ' (이미 있는 이력 ' + m.stat.dup + '줄은 건너뜀)' : '') + '.');
     location.hash = '#/dash';
     render();
   }
-  function sampleWorkbookAoa(aoa) {
+  function sampleWorkbookAoa(aoa, haoa) {
     // 앱이 실제 파일을 읽는 길과 같게: 엑셀로 썼다가 다시 읽습니다(날짜 칸 포함)
     var conv = aoa.map(function (row, i) { return i < 3 ? row : row.map(function (v, c) { return (c === 6 || c === 7) && typeof v === 'string' && v ? new Date(v + 'T00:00:00') : v; }); });
+    var hconv = (haoa || []).map(function (row, i) { return i < 2 ? row : row.map(function (v, c) { return [5, 6, 9].indexOf(c) >= 0 && typeof v === 'string' && v ? new Date(v + 'T00:00:00') : v; }); });
     var wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(conv, { cellDates: true }), '관리대장');
+    if (hconv.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(hconv, { cellDates: true }), '인증 이력');
     return XLSX.read(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }), { type: 'array', cellDates: true });
   }
   function loadSample() {
     var b = Sample.build(L.localToday());
-    var it = prepare('가상 샘플 관리대장(기준일 ' + L.localToday() + ')', sampleWorkbookAoa(b.aoa));
+    var it = prepare('가상 샘플 관리대장(기준일 ' + L.localToday() + ')', sampleWorkbookAoa(b.aoa, b.histAoa));
+    P.del(allPdfIds());
     db = L.emptyDb();
-    db.records = it.result.records;
+    db.records = combine([], [it]).records;
     db.files = [{ name: it.name, sheet: it.sheet, rows: db.records.length, at: new Date().toISOString().slice(0, 16).replace('T', ' ') }];
     var c = b.compare;
     db.compare = { oldText: c.oldText, newText: c.newText, oldName: c.oldName, newName: c.newName, recId: db.records[0] ? db.records[0].id : '', answer: '' };
@@ -158,9 +182,22 @@
     db.sample = true;
     ui.pending = [];
     save();
-    toast('가상 샘플 22건과 비교용 인증서 2장을 불러왔습니다.');
+    var nRun = db.records.filter(L.isRunning).length;
+    toast('가상 샘플(운영 중 ' + nRun + '건 · 중지·종료 ' + (db.records.length - nRun) + '건 · 지난 인증서 이력)과 비교용 인증서 2장을 불러왔습니다.');
     location.hash = '#/dash';
     render();
+    attachSamplePdfs(b.pdfs);
+  }
+  /* 가상 인증서 PDF(글자층 있는 1쪽)를 만들어 해당 인증·이력 줄에 붙입니다 */
+  function attachSamplePdfs(list) {
+    var jobs = (list || []).map(function (x) {
+      var rec = db.records.filter(function (r) { return L.lineKey(r) === L.lineKey(x) || (L.modelKey(r.model) === L.modelKey(x.model) && r.body === x.body && r.kind === x.kind); })[0];
+      if (!rec) return null;
+      var target = rec.certNo === x.certNo ? rec : (rec.history || []).filter(function (hh) { return hh.certNo === x.certNo; })[0];
+      if (!target) return null;
+      return P.putBytes(Sample.pdfBytes(x.text), x.name, L.localToday()).then(function (meta) { target.pdf = meta; });
+    }).filter(Boolean);
+    return Promise.all(jobs).then(function () { if (db.sample) { save(); render(); } }, function (e) { toast('샘플 PDF 를 저장하지 못했습니다: ' + e.message, true); });
   }
   function pageImport() {
     var input = h('input', { type: 'file', multiple: true, accept: '.xlsx,.xlsm,.xls,.csv' });
@@ -178,7 +215,8 @@
           h('button', { type: 'button', class: 'btn', onclick: function () { if (!db.records.length || confirm('지금 데이터를 지우고 가상 샘플을 불러올까요?')) loadSample(); } }, '샘플로 시작'),
           h('a', { class: 'btn', href: 'samples/' + encodeURIComponent('인증_관리대장_샘플.xlsx'), download: '' }, '샘플 관리대장 내려받기')),
         h('ul', { class: 'note', style: 'margin-top:10px' },
-          h('li', null, '꼭 필요한 열: 인증기관(선급) · 인증 종류 · 만료일. 있으면 쓰는 열: 제품(군) · 모델 · 인증서 번호 · 발급일 · 진행 단계 · 신청일 · 갱신 리드타임(일) · 주관 부서 · 담당자 · 배포일 · 비고.'),
+          h('li', null, '꼭 필요한 열: 인증기관(선급) · 인증 종류 · 만료일. 있으면 쓰는 열: 제품(군) · 모델-형식 · 인증서 번호 · 발급일 · 진행 단계 · 신청일 · 갱신 리드타임(일) · 주관 부서 · 담당자 · 배포일 · 운영 상태 · 중지 사유 · 중지일 · 비고.'),
+          h('li', null, '지난 인증서·중지된 인증은 이름에 「이력」이 든 시트(예: 「인증 이력」)에 같은 열로 적거나, 관리대장 줄의 운영 상태에 「갱신됨」(지난 인증서) · 「중지」 · 「만료 종료」 · 「폐기」로 적어 주세요. 같은 모델-형식 · 기관 · 종류의 인증에 이력으로 붙습니다.'),
           h('li', null, '열 이름이 조금 달라도(「선급」「유효기간」「Valid until」 …) 찾고, 못 찾은 열은 아래에서 골라 연결합니다.'),
           h('li', null, '같은 인증(기관·종류·제품·모델·번호가 같음)은 다시 넣어도 한 행입니다. 이 도구에서 바꾼 진행 단계·배포일은 지킵니다.')),
         ui.errors.length ? h('div', { class: 'alert warn' }, h('ul', null, ui.errors.map(function (e) { return h('li', null, e); }))) : null)];
@@ -194,7 +232,7 @@
     if (db.files.length) out.push(h('section', { class: 'card' }, h('h2', null, '가져온 파일'),
       table(['파일', '시트', '인증 수', '가져온 때'], db.files.slice().reverse().map(function (f) { return [f.name, f.sheet, f.rows, f.at]; }), { num: [0, 0, 1, 0] }),
       h('div', { class: 'btn-row', style: 'margin-top:10px' }, h('button', { type: 'button', class: 'btn btn-danger', onclick: function () {
-        if (confirm('관리대장·비교 글·설정을 모두 지울까요? 되돌릴 수 없습니다(JSON 백업을 먼저 받아 두세요).')) { S.clearDb(); db = L.emptyDb(); save(); render(); }
+        if (confirm('관리대장·이력·인증서 PDF·비교 글·설정을 모두 지울까요? 되돌릴 수 없습니다(JSON 백업을 먼저 받아 두세요).')) { S.clearDb(); P.clear(); db = L.emptyDb(); save(); render(); }
       } }, '모든 데이터 지우기'))));
     return out;
   }
@@ -218,7 +256,14 @@
       h('div', { class: 'form-grid', style: 'margin:8px 0' }, fld('시트', sheetSel, det.headerRow >= 0 ? '머리행: ' + (det.headerRow + 1) + '행' : '')),
       det.warnings.map(function (w) { return h('p', { class: 'alert warn' }, w); }),
       grid,
-      r.warnings.length ? h('details', { class: 'warn-list' }, h('summary', null, '행 알림 ' + r.warnings.length + '건'), h('ul', null, r.warnings.slice(0, 80).map(function (w) { return h('li', null, w.row + '행: ' + w.msg); }))) : null);
+      r.warnings.length ? h('details', { class: 'warn-list' }, h('summary', null, '행 알림 ' + r.warnings.length + '건'), h('ul', null, r.warnings.slice(0, 80).map(function (w) { return h('li', null, w.row + '행: ' + w.msg); }))) : null,
+      (function () {
+        var nh = r.records.filter(function (x) { return x.isHistory; }).length, ns = r.records.filter(function (x) { return !x.isHistory && x.state !== 'active'; }).length;
+        var lines = [];
+        if (nh || ns) lines.push(h('li', null, '이 시트에서: 지난 인증서(갱신됨 등) ' + nh + '줄 · 중지·종료 인증 ' + ns + '건'));
+        (it.hist || []).forEach(function (x) { lines.push(h('li', null, '이력 시트 「' + x.name + '」 ' + x.result.records.length + '줄도 함께 읽습니다' + (x.result.warnings.length ? ' (행 알림 ' + x.result.warnings.length + '건)' : '') + '.')); });
+        return lines.length ? h('ul', { class: 'note' }, lines) : null;
+      })());
   }
 
   /* ── ① 대시보드 ─────────────────────────── */
@@ -227,7 +272,7 @@
     var Sx = settings(), t = today(), sm = L.summary(db.records, Sx, t);
     var c = sm.count;
     var tiles = h('div', { class: 'tiles status-tiles' },
-      tile('전체 인증', db.records.length + '건', '기준일 ' + t),
+      tile('운영 중 인증', sm.running + '건', '기준일 ' + t + (c.inactive ? ' · 중지·종료 ' + c.inactive + '건은 이력에만' : '')),
       tile('만료', c.expired + '건', '만료일이 지남', 'st-tile ' + (c.expired ? 'lv-hi' : 'lv-ok')),
       tile('지연', c.late + '건', '단계 기한이 ' + Sx.graceDays + '일 넘게 지남', 'st-tile ' + (c.late ? 'lv-hi' : 'lv-ok')),
       tile('임박', c.urgent + '건', '만료 ' + Sx.urgentDays + '일 안', 'st-tile ' + (c.urgent ? 'lv-mid' : 'lv-ok')),
@@ -314,11 +359,12 @@
       if (body !== 'all' && x.rec.body !== body) return false;
       if (status === 'attention') return x.st.level >= 3;
       if (status === 'progress') return x.st.code === 'active' || x.st.code === 'soon';
+      if (status === 'running') return x.st.code !== 'inactive';
       return status === 'all' || x.st.code === status;
     });
   }
   function filterBar(stKey, bodyKey, extra) {
-    var stSel = h('select', { 'aria-label': '상태' }, [['all', '전체'], ['attention', '살펴볼 것(만료·지연·임박·배포)'], ['progress', '준비 시작·예정']].concat(L.STATUS_ORDER.map(function (c) { return [c, L.statusLabel(c)]; })).map(function (o) {
+    var stSel = h('select', { 'aria-label': '상태' }, [['all', '전체'], ['running', '운영 중만'], ['attention', '살펴볼 것(만료·지연·임박·배포)'], ['progress', '준비 시작·예정']].concat(L.STATUS_ORDER.map(function (c) { return [c, L.statusLabel(c)]; })).map(function (o) {
       var op = h('option', { value: o[0] }, o[1]); if (o[0] === ui[stKey]) op.selected = true; return op;
     }));
     stSel.addEventListener('change', function () { ui[stKey] = stSel.value; render(); });
@@ -358,7 +404,7 @@
   }
 
   /* ── ③ 관리대장 ─────────────────────────── */
-  var EDIT_FIELDS = ['body', 'kind', 'product', 'model', 'certNo', 'issued', 'expires', 'stage', 'applied', 'leadDays', 'owner', 'person', 'distributed', 'note'];
+  var EDIT_FIELDS = ['body', 'kind', 'product', 'model', 'certNo', 'issued', 'expires', 'stage', 'applied', 'leadDays', 'owner', 'person', 'distributed', 'state', 'stopReason', 'stopDate', 'note'];
   function editCard() {
     var rec = ui.editId ? recById(ui.editId) : null;
     var inp = {};
@@ -366,7 +412,9 @@
       var v = rec ? rec[f] : '';
       if (f === 'stage') {
         inp[f] = h('select', null, L.STAGES.map(function (s) { var o = h('option', { value: s.id }, s.label); if (rec && rec.stage === s.id) o.selected = true; return o; }));
-      } else if (['issued', 'expires', 'applied', 'distributed'].indexOf(f) >= 0) inp[f] = h('input', { type: 'date', value: v || '' });
+      } else if (f === 'state') {
+        inp[f] = h('select', null, L.STATES.map(function (s) { var o = h('option', { value: s.id }, s.label); if ((rec ? rec.state || 'active' : 'active') === s.id) o.selected = true; return o; }));
+      } else if (['issued', 'expires', 'applied', 'distributed', 'stopDate'].indexOf(f) >= 0) inp[f] = h('input', { type: 'date', value: v || '' });
       else if (f === 'leadDays') inp[f] = h('input', { type: 'number', min: 1, step: 1, value: v || '', placeholder: '비우면 설정값' });
       else inp[f] = h('input', { value: v == null ? '' : v });
     });
@@ -374,8 +422,9 @@
       var o = {}; EDIT_FIELDS.forEach(function (f) { o[f] = (inp[f].value || '').trim(); });
       if (!o.body || !o.kind || !o.expires) { toast('인증기관·인증 종류·만료일은 꼭 적어 주세요.', true); return; }
       o.leadDays = o.leadDays ? Math.round(Number(o.leadDays)) || null : null;
+      if (o.state === 'active') { o.stopReason = ''; o.stopDate = ''; } else if (!o.stopDate) o.stopDate = today();
       if (rec) { Object.keys(o).forEach(function (k) { rec[k] = o[k]; }); rec.key = L.recordKey(rec); }
-      else { o.history = []; o.key = L.recordKey(o); o.id = 'c' + Date.now().toString(36); db.records.push(o); }
+      else { o.history = []; o.pdf = null; o.key = L.recordKey(o); o.id = 'c' + Date.now().toString(36); db.records.push(o); }
       ui.editId = ''; save(); toast(rec ? '고쳤습니다.' : '추가했습니다.'); render();
     }
     return h('details', { class: 'card', open: !!rec || null, id: 'editCard' },
@@ -405,10 +454,13 @@
       db.records.length ? h('div', { class: 'btn-row no-print' }, h('button', { type: 'button', class: 'btn btn-primary', onclick: exportLedger }, '엑셀로 내려받기(계획 날짜 포함)')) : null);
     if (!db.records.length) return [head, editCard(), emptyNotice()];
     var list = listFilter(evaluated(), ui.lStatus, ui.lBody);
-    list.sort(function (a, b) { return b.st.level - a.st.level || (a.rec.expires < b.rec.expires ? -1 : 1); });
+    if (ui.lSort === 'model') list.sort(function (a, b) { var ka = L.modelKey(a.rec.model) || '\uffff', kb = L.modelKey(b.rec.model) || '\uffff'; return ka < kb ? -1 : ka > kb ? 1 : b.st.level - a.st.level; });
+    else list.sort(function (a, b) { return b.st.level - a.st.level || (a.rec.expires < b.rec.expires ? -1 : 1); });
+    var sortSel = h('select', { 'aria-label': '줄 순서' }, [['status', '상태 순'], ['model', '모델-형식 순']].map(function (o) { var op = h('option', { value: o[0] }, o[1]); if ((ui.lSort || 'status') === o[0]) op.selected = true; return op; }));
+    sortSel.addEventListener('change', function () { ui.lSort = sortSel.value; render(); });
     var rows = list.map(function (x) {
-      var r = x.rec;
-      var stage = h('select', { 'aria-label': '진행 단계' }, L.STAGES.map(function (s) { var o = h('option', { value: s.id }, s.label); if (r.stage === s.id) o.selected = true; return o; }));
+      var r = x.rec, run = L.isRunning(r);
+      var stage = h('select', { 'aria-label': '진행 단계', disabled: !run || null, title: run ? null : '운영 중이 아닌 인증은 진행 단계를 바꾸지 않습니다' }, L.STAGES.map(function (s) { var o = h('option', { value: s.id }, s.label); if (r.stage === s.id) o.selected = true; return o; }));
       stage.addEventListener('change', function () { r.stage = stage.value; if (r.stage === 'apply' && !r.applied) r.applied = today(); save(); render(); });
       var applied = h('input', { type: 'date', value: r.applied || '', 'aria-label': '신청일' });
       applied.addEventListener('change', function () { r.applied = applied.value; save(); render(); });
@@ -416,16 +468,18 @@
       dist.addEventListener('change', function () { r.distributed = dist.value; save(); render(); });
       return { cls: lvCls(x.st.level), cells: [
         h('span', null, stPill(x.st), h('span', { class: 'sub' }, x.st.msg)),
-        h('span', null, L.certTitle(r), h('span', { class: 'sub' }, (r.certNo || '번호 없음') + (r.history && r.history.length ? ' · 이력 ' + r.history.length + '건' : '') + (r.note ? ' · ' + r.note : ''))),
+        h('span', null, L.certTitle(r), h('span', { class: 'sub' }, (r.certNo || '번호 없음') + (L.modelKey(r.model) ? ' · 묶음 ' + L.modelKey(r.model) : '') + (r.history && r.history.length ? ' · 이력 ' + r.history.length + '건' : '') + (r.note ? ' · ' + r.note : ''))),
         h('span', null, r.expires, h('span', { class: 'sub' }, L.dLabel(x.st.daysLeft))),
         stage, applied, dist, h('span', null, r.owner || '-', h('span', { class: 'sub' }, r.person || '')),
         h('div', { class: 'btn-row' },
           h('button', { type: 'button', class: 'btn btn-sm', onclick: function () { ui.editId = r.id; render(); var e = document.getElementById('editCard'); if (e) e.scrollIntoView(); } }, '고치기'),
-          r.stage === 'done' ? h('button', { type: 'button', class: 'btn btn-sm', onclick: function () { ui.renewId = r.id; render(); window.scrollTo(0, 0); } }, '다음 주기로') : null,
-          h('button', { type: 'button', class: 'btn btn-sm btn-danger', onclick: function () { if (confirm(L.certTitle(r) + ' 을(를) 지울까요?')) { db.records.splice(db.records.indexOf(r), 1); save(); render(); } } }, '지우기'))
+          r.stage === 'done' && run ? h('button', { type: 'button', class: 'btn btn-sm', onclick: function () { ui.renewId = r.id; render(); window.scrollTo(0, 0); } }, '다음 주기로') : null,
+          h('a', { class: 'btn btn-sm', href: '#/models?g=' + encodeURIComponent(L.modelKey(r.model)) }, '이력'),
+          pdfControls(r, true),
+          h('button', { type: 'button', class: 'btn btn-sm btn-danger', onclick: function () { removeRecord(r); } }, '지우기'))
       ], tdCls: [0, 0, 'date', 0, 0, 0, 0, 0] };
     });
-    return [head, ui.renewId ? renewCard() : null, filterBar('lStatus', 'lBody'),
+    return [head, ui.renewId ? renewCard() : null, filterBar('lStatus', 'lBody', fld('줄 순서', sortSel)),
       h('section', { class: 'card' }, h('h2', null, '인증 ' + list.length + '건' + (list.length < db.records.length ? ' / 전체 ' + db.records.length + '건' : '')),
         table(['상태', '인증', '만료일', '진행 단계', '신청일', '배포일', '주관·담당', ''], rows)),
       editCard()];
@@ -433,10 +487,202 @@
   function exportLedger() {
     var Sx = settings(), t = today(), wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([L.LEDGER_HEAD].concat(L.ledgerRows(db.records, Sx, t))), '관리대장(' + t + ')');
-    var hist = [['인증기관', '인증 종류', '제품(군)', '모델', '이전 인증서 번호', '발급일', '만료일', '신청일', '배포일', '넘긴 날']];
-    db.records.forEach(function (r) { (r.history || []).forEach(function (x) { hist.push([r.body, r.kind, r.product, r.model, x.certNo, x.issued, x.expires, x.applied, x.distributed, x.closed]); }); });
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(hist), '이전 인증서 이력');
+    // 이력 시트 — 이 파일을 그대로 다시 가져와도 같은 인증에 이력으로 붙습니다
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([L.HISTORY_HEAD].concat(L.historyRows(db.records))), '인증 이력');
     XLSX.writeFile(wb, '인증_관리대장_' + t + '.xlsx');
+  }
+
+  /* ── 인증서 PDF (2차) ───────────────────── */
+  function removeRecord(r) {
+    var n = pdfIdsOf(r).length;
+    if (!confirm(L.certTitle(r) + ' 을(를) 지울까요? 이력 ' + (r.history || []).length + '줄' + (n ? '과 붙인 PDF ' + n + '장' : '') + '도 함께 지워집니다.')) return;
+    P.del(pdfIdsOf(r));
+    db.records.splice(db.records.indexOf(r), 1); save(); render();
+  }
+  function pdfPick(label, cls, onFile) {
+    var fi = h('input', { type: 'file', accept: '.pdf,application/pdf', 'aria-label': label });
+    fi.addEventListener('change', function () { var f = fi.files[0]; fi.value = ''; if (f) onFile(f); });
+    return h('label', { class: 'btn btn-sm' + (cls ? ' ' + cls : '') }, label, fi);
+  }
+  /* target: 인증(record) 또는 이력 한 줄 — target.pdf = { id, name, size, at } */
+  function pdfControls(target, compact) {
+    function setFile(f) {
+      P.addFile(f, today()).then(function (meta) {
+        var old = target.pdf; target.pdf = meta;
+        if (!save()) toast('PDF 는 저장했지만 관리대장을 이 브라우저에 저장하지 못했습니다 — JSON 백업을 받아 두세요.', true);
+        else toast('PDF 를 붙였습니다 — ' + meta.name + ' (' + P.fmt(meta.size) + ')' + (P.available() ? '' : ' · 이 창을 닫으면 사라집니다(브라우저 저장소를 쓸 수 없음)'));
+        if (old && old.id !== meta.id) P.del([old.id]);
+        render();
+      }, function (e) { toast(e.message, true); });
+    }
+    if (!target.pdf) return pdfPick(compact ? 'PDF 붙이기' : '인증서 PDF 붙이기', '', setFile);
+    var p = target.pdf;
+    return h('span', { class: 'pdf-ctl' },
+      h('button', { type: 'button', class: 'btn btn-sm btn-pdf', title: p.name + ' · ' + P.fmt(p.size), onclick: function () { showPdf(p); } }, compact ? 'PDF 보기' : 'PDF 보기 · ' + P.fmt(p.size)),
+      compact ? null : pdfPick('바꾸기', '', setFile),
+      compact ? null : h('button', { type: 'button', class: 'btn btn-sm btn-danger', onclick: function () {
+        if (!confirm(p.name + ' 을(를) 뺄까요?')) return;
+        P.del([p.id]); target.pdf = null; save(); render();
+      } }, 'PDF 빼기'));
+  }
+  var viewerUrl = '';
+  function closePdf() {
+    var v = document.getElementById('pdfViewer'); if (v) v.remove();
+    if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = ''; }
+  }
+  /* 화면 안 보기 + 새 탭으로 열기(blob 주소) */
+  function showPdf(meta) {
+    P.url(meta.id).then(function (u) {
+      closePdf(); viewerUrl = u;
+      var box = h('div', { class: 'pdf-viewer', id: 'pdfViewer', role: 'dialog', 'aria-modal': 'true', 'aria-label': meta.name },
+        h('div', { class: 'pdf-panel' },
+          h('div', { class: 'pdf-bar' },
+            h('strong', { class: 'pdf-name' }, meta.name), h('span', { class: 'note' }, P.fmt(meta.size) + (meta.at ? ' · 붙인 날 ' + meta.at : '')),
+            h('div', { class: 'btn-row' },
+              h('a', { class: 'btn btn-sm btn-primary', href: u, target: '_blank', rel: 'noopener', id: 'pdfNewTab' }, '새 탭에서 열기'),
+              h('a', { class: 'btn btn-sm', href: u, download: meta.name }, '내려받기'),
+              h('button', { type: 'button', class: 'btn btn-sm', onclick: closePdf }, '닫기'))),
+          h('iframe', { class: 'pdf-frame', src: u, title: meta.name })));
+      box.addEventListener('click', function (e) { if (e.target === box) closePdf(); });
+      document.body.appendChild(box);
+      var nt = document.getElementById('pdfNewTab'); if (nt) nt.focus();
+    }, function (e) { toast(e.message, true); });
+  }
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closePdf(); });
+
+  /* ── ③-2 모델별 이력 (2차) ───────────────── */
+  function statePill(state, current) {
+    return h('span', { class: 'st st-state-' + (state || 'active') }, (current ? '지금 · ' : '') + L.stateLabel(state || 'active'));
+  }
+  function histForm(g) {
+    var recSel = h('select', { 'aria-label': '이력을 붙일 인증' }, g.records.map(function (r) { return h('option', { value: r.id }, '[' + r.body + '] ' + r.kind + (r.certNo ? ' · 지금 ' + r.certNo : '') + (L.isRunning(r) ? '' : ' (' + L.stateLabel(r.state) + ')')); }));
+    var no = h('input', { placeholder: '지난 인증서 번호', 'aria-label': '지난 인증서 번호' }), is = h('input', { type: 'date', 'aria-label': '발급일' }), ex = h('input', { type: 'date', 'aria-label': '만료일' });
+    var stSel = h('select', { 'aria-label': '이력 상태' }, L.HIST_STATES.filter(function (x) { return x.id !== 'active'; }).map(function (x) { return h('option', { value: x.id }, x.label); }));
+    var reason = h('input', { placeholder: '예: 고객 요구 없음 · 모델 단종', 'aria-label': '사유' }), sd = h('input', { type: 'date', 'aria-label': '중지일' }), note = h('input', { 'aria-label': '비고' });
+    var file = h('input', { type: 'file', accept: '.pdf,application/pdf', 'aria-label': '이력 인증서 PDF' });
+    function go() {
+      var rec = recById(recSel.value); if (!rec) return;
+      var n;
+      try { n = L.addHistory(rec, { certNo: no.value, issued: is.value, expires: ex.value, state: stSel.value, reason: reason.value, stopDate: sd.value, note: note.value, src: 'manual' }); }
+      catch (e) { toast(e.message, true); return; }
+      var added = n.history.filter(function (x) { return !(rec.history || []).some(function (y) { return y.id === x.id; }); })[0];
+      function done(meta) {
+        if (meta && added) added.pdf = meta;
+        db.records[db.records.indexOf(rec)] = n; ui.histFor = ''; save(); toast('지난 인증서 이력을 더했습니다 — ' + g.label + ' 이력 ' + (g.histCount + 1) + '줄.'); render();
+      }
+      var f = file.files[0];
+      if (f) P.addFile(f, today()).then(done, function (e) { toast(e.message + ' (이력은 PDF 없이 더하지 않았습니다)', true); });
+      else done(null);
+    }
+    return h('div', { class: 'block hist-form' },
+      h('h3', null, '과거 이력 추가 — ' + g.label),
+      h('p', { class: 'note' }, '지난 인증서 한 장을 한 줄로 적습니다. 「갱신됨」은 다음 인증서로 이어진 것, 「중지」 「만료 종료」 「폐기」는 그때 멈춘 것입니다. 여러 줄을 한꺼번에 넣을 때는 「인증 이력」 시트로 가져오기를 써 주세요.'),
+      h('div', { class: 'form-grid' }, fld('붙일 인증', recSel), fld('인증서 번호', no), fld('발급일', is), fld('만료일', ex), fld('이력 상태', stSel), fld('사유(중지·종료일 때)', reason), fld('중지일', sd), fld('비고', note), fld('인증서 PDF(선택)', file, '한 장 ' + P.fmt(P.MAX_BYTES) + ' 까지')),
+      h('div', { class: 'btn-row', style: 'margin-top:10px' },
+        h('button', { type: 'button', class: 'btn btn-primary', onclick: go }, '이력 더하기'),
+        h('button', { type: 'button', class: 'btn', onclick: function () { ui.histFor = ''; render(); } }, '그만두기')));
+  }
+  function stateForm(r) {
+    var stSel = h('select', { 'aria-label': '운영 상태' }, L.STATES.map(function (x) { var o = h('option', { value: x.id }, x.label); if ((r.state || 'active') === x.id) o.selected = true; return o; }));
+    var reason = h('input', { value: r.stopReason || '', placeholder: '예: 고객 요구 없음 · 모델 단종 · 수출 지역 변경', 'aria-label': '중지 사유' });
+    var sd = h('input', { type: 'date', value: r.stopDate || today(), 'aria-label': '중지일' });
+    return h('div', { class: 'block hist-form' },
+      h('h3', null, '운영 상태 바꾸기 — ' + L.certTitle(r)),
+      h('p', { class: 'note' }, '중지 · 만료 종료 · 폐기로 두면 갱신 알림·타임라인·대시보드에서 빠지고, 이 화면과 관리대장(「중지·종료」 거르기)에는 남습니다. 다시 「운영 중」으로 두면 알림이 돌아옵니다.'),
+      h('div', { class: 'form-grid' }, fld('운영 상태', stSel), fld('사유', reason), fld('중지일(비우면 기준일)', sd)),
+      h('div', { class: 'btn-row', style: 'margin-top:10px' },
+        h('button', { type: 'button', class: 'btn btn-primary', onclick: function () {
+          var n = L.setState(r, stSel.value, reason.value, sd.value, today());
+          db.records[db.records.indexOf(r)] = n; ui.stateId = ''; save(); toast(L.certTitle(r) + ' — ' + L.stateLabel(n.state) + '(으)로 두었습니다.'); render();
+        } }, '저장'),
+        h('button', { type: 'button', class: 'btn', onclick: function () { ui.stateId = ''; render(); } }, '그만두기')));
+  }
+  function groupCard(g, open) {
+    var head = h('summary', null,
+      h('span', { class: 'g-title' }, g.label),
+      g.key ? h('span', { class: 'g-key', title: '묶음 키 — 띄어쓰기·대소문자·하이픈을 지운 모델-형식' }, g.key) : null,
+      h('span', { class: 'g-count' }, '운영 중 ' + g.running + (g.stopped ? ' · 중지·종료 ' + g.stopped : '') + ' · 이력 ' + g.histCount + (g.pdfs ? ' · PDF ' + g.pdfs : '')),
+      g.worst ? stPill(g.worst) : statePill('stopped'));
+    var recRows = g.evaluated.map(function (x) {
+      var r = x.rec;
+      return { cls: L.isRunning(r) ? lvCls(x.st.level) : 'inactive', cells: [
+        h('span', null, stPill(x.st), h('span', { class: 'sub' }, x.st.msg)),
+        h('span', null, '[' + r.body + '] ' + r.kind, h('span', { class: 'sub' }, (r.product || '') + (r.model ? ' · ' + r.model : ''))),
+        h('span', null, r.certNo || '-', h('span', { class: 'sub' }, (r.issued || '?') + ' ~ ' + r.expires)),
+        pdfControls(r, false),
+        h('div', { class: 'btn-row' },
+          h('button', { type: 'button', class: 'btn btn-sm', onclick: function () { ui.stateId = r.id; ui.histFor = ''; render(); } }, L.isRunning(r) ? '중지·종료로' : '운영 상태'),
+          h('button', { type: 'button', class: 'btn btn-sm', onclick: function () { ui.editId = r.id; location.hash = '#/ledger'; } }, '고치기'))
+      ], tdCls: [0, 0, 'date', 0, 0] };
+    });
+    var tl = h('ol', { class: 'timeline' }, g.entries.map(function (e) {
+      var r = e.rec;
+      return h('li', { class: 'tl-item' + (e.current ? ' current' : '') + (e.state !== 'active' && e.state !== 'renewed' ? ' stopped' : '') },
+        h('div', { class: 'tl-date' }, (e.issued || '발급일 ?') + ' ~ ' + (e.expires || '?')),
+        h('div', { class: 'tl-body' },
+          h('div', { class: 'tl-line' }, statePill(e.state, e.current), h('strong', null, e.certNo || '(번호 없음)'), h('span', { class: 'note' }, '[' + r.body + '] ' + r.kind)),
+          (e.reason || e.stopDate) ? h('div', { class: 'note' }, (e.stopDate ? '중지일 ' + e.stopDate : '') + (e.reason ? (e.stopDate ? ' · ' : '') + '사유: ' + e.reason : '')) : null,
+          e.note ? h('div', { class: 'note' }, e.note) : null,
+          h('div', { class: 'btn-row tl-actions' }, pdfControls(e.current ? r : e.hist, false),
+            e.current ? null : h('button', { type: 'button', class: 'btn btn-sm btn-danger', onclick: function () {
+              if (!confirm((e.certNo || '이 줄') + ' 이력을 지울까요?' + (e.pdf ? ' 붙인 PDF 도 지워집니다.' : ''))) return;
+              if (e.pdf) P.del([e.pdf.id]);
+              r.history = (r.history || []).filter(function (x) { return x !== e.hist; }); save(); render();
+            } }, '이력 지우기'))));
+    }));
+    var forms = [];
+    g.records.forEach(function (r) { if (ui.stateId === r.id) forms.push(stateForm(r)); });
+    if (ui.histFor === g.key) forms.push(histForm(g));
+    var d = h('details', { class: 'card group', open: open || forms.length ? true : null, 'data-key': g.key, id: 'g-' + (g.key || 'none') },
+      head,
+      g.names.length > 1 ? h('p', { class: 'note' }, '같은 묶음으로 본 표기: ' + g.names.join(' · ')) : null,
+      table(['상태', '인증(기관·종류)', '지금 인증서', '인증서 PDF', ''], recRows),
+      forms,
+      h('h3', null, '인증서 이력 (' + g.entries.length + '장, 최근 것이 위)'),
+      tl,
+      h('div', { class: 'btn-row', style: 'margin-top:8px' },
+        ui.histFor === g.key ? null : h('button', { type: 'button', class: 'btn', onclick: function () { ui.histFor = g.key; ui.stateId = ''; render(); } }, '과거 이력 추가')));
+    d.addEventListener('toggle', function () { ui.open[g.key] = d.open; });
+    return d;
+  }
+  function pageModels() {
+    if (!db.records.length) return [pageHead('③-2', '모델별 이력', ''), emptyNotice()];
+    var t = today(), groups = L.groupByModel(db.records, settings(), t);
+    var q = L.norm(ui.mQuery), qk = L.modelKey(ui.mQuery);
+    var focus = (location.hash.split('?g=')[1] || '');
+    if (focus) { focus = decodeURIComponent(focus); ui.open[focus] = true; }
+    var shown = groups.filter(function (g) {
+      if (ui.mState === 'stopped' && !g.stopped) return false;
+      if (ui.mState === 'running' && !g.running) return false;
+      if (ui.mState === 'history' && !g.histCount) return false;
+      if (!q) return true;
+      if (qk && g.key.indexOf(qk) >= 0) return true;
+      return g.entries.some(function (e) { return L.norm(e.certNo + ' ' + e.rec.body + ' ' + e.rec.kind + ' ' + e.rec.product).indexOf(q) >= 0; });
+    });
+    var stSel = h('select', { 'aria-label': '보기' }, [['all', '모든 묶음'], ['running', '운영 중 인증이 있는 묶음'], ['stopped', '중지·종료가 있는 묶음'], ['history', '지난 이력이 있는 묶음']].map(function (o) { var op = h('option', { value: o[0] }, o[1]); if (ui.mState === o[0]) op.selected = true; return op; }));
+    stSel.addEventListener('change', function () { ui.mState = stSel.value; render(); });
+    var qi = h('input', { type: 'search', value: ui.mQuery, placeholder: '모델-형식 · 기관 · 인증서 번호', 'aria-label': '찾기' });
+    qi.addEventListener('change', function () { ui.mQuery = qi.value; render(); });
+    var nRun = db.records.filter(L.isRunning).length, nHist = 0, nPdf = 0;
+    groups.forEach(function (g) { nHist += g.histCount; nPdf += g.pdfs; });
+    var noKey = groups.filter(function (g) { return !g.key; })[0];
+    var defOpen = shown.length <= 12;
+    return [
+      pageHead('③-2', '모델별 이력', '관리대장의 「모델-형식」을 묶음 키로, 같은 모델의 인증(기관·종류별)과 지난 인증서를 한곳에 봅니다. 띄어쓰기·대소문자·하이픈 모양이 달라도 같은 모델로 묶습니다.'),
+      h('div', { class: 'tiles status-tiles' },
+        tile('모델-형식 묶음', groups.filter(function (g) { return g.key; }).length + '개', noKey ? '모델-형식 없는 인증 ' + noKey.records.length + '건 따로' : ''),
+        tile('운영 중 인증', nRun + '건', '갱신 알림 대상'),
+        tile('중지·종료', (db.records.length - nRun) + '건', '알림에서 빠짐 · 이력에 남음'),
+        tile('지난 인증서 이력', nHist + '줄', ''),
+        tile('인증서 PDF', nPdf + '장', P.available() ? '이 브라우저에 저장' : '이 창에만(저장소를 쓸 수 없음)')),
+      h('section', { class: 'card filters no-print' }, fld('보기', stSel), fld('찾기', qi)),
+      shown.length ? shown.map(function (g) { return groupCard(g, ui.open[g.key] != null ? ui.open[g.key] : defOpen); }) : h('p', { class: 'card note' }, '조건에 맞는 묶음이 없습니다.'),
+      h('section', { class: 'card' }, h('h2', null, '이렇게 묶습니다'),
+        h('ul', { class: 'note' },
+          h('li', null, '묶음 키 = 모델-형식에서 띄어쓰기·하이픈·밑줄·가운뎃점을 지우고 대문자로 바꾼 글자입니다. 「HC-100 계열」 「hc100계열」 「HC–100 계열」은 모두 HC100계열 입니다. 빈칸·「-」는 묶지 않고 「모델·형식 미기재」에 모읍니다.'),
+          h('li', null, '한 묶음 안에서 인증은 기관·종류별로 한 줄(지금의 인증서)이고, 지난 인증서는 그 인증의 이력입니다. 「다음 주기로」로 넘기면 지금 인증서와 그 PDF 가 이력으로 내려갑니다.'),
+          h('li', null, 'PDF 는 서버로 보내지 않고 이 브라우저(IndexedDB)에만 둡니다. 한 장 ' + P.fmt(P.MAX_BYTES) + ' 까지. 다른 PC 로 옮길 때는 설정의 「JSON 백업(PDF 포함)」을 써 주세요.')))
+    ];
   }
 
   /* ── ④ 알림 ─────────────────────────────── */
@@ -738,7 +984,17 @@
   }
 
   /* ── 설정 ─────────────────────────────────── */
+  function backupJson(withPdf) {
+    var ids = allPdfIds(), name = '인증관리_백업_' + L.localToday() + (withPdf ? '_PDF포함' : '') + '.json';
+    if (!withPdf) { download(name, new Blob([JSON.stringify(Object.assign({}, db, { pdfsOmitted: ids.length }))], { type: 'application/json' })); return; }
+    P.exportAll(ids).then(function (list) {
+      download(name, new Blob([JSON.stringify(Object.assign({}, db, { pdfs: list }))], { type: 'application/json' }));
+      if (list.length < ids.length) toast('PDF ' + (ids.length - list.length) + '장은 이 브라우저에서 찾지 못해 빠졌습니다.', true);
+    }, function (e) { toast('PDF 를 읽지 못했습니다: ' + e.message, true); });
+  }
   function pageSettings() {
+    var pdfCount = { n: 0, bytes: 0 };
+    db.records.forEach(function (r) { [r.pdf].concat((r.history || []).map(function (x) { return x.pdf; })).forEach(function (p) { if (p) { pdfCount.n++; pdfCount.bytes += p.size || 0; } }); });
     var s = settings();
     function num(v, lo, hi) { return h('input', { type: 'number', min: lo, max: hi, step: 1, inputmode: 'numeric', value: v }); }
     var inp = { today: h('input', { type: 'date', value: s.today }), noticeDays: num(s.noticeDays, 0, 365), urgentDays: num(s.urgentDays, 0, 730), graceDays: num(s.graceDays, 0, 90), lookahead: num(s.lookahead, 0, 60) };
@@ -776,7 +1032,19 @@
     var backup = h('input', { type: 'file', accept: '.json' });
     backup.addEventListener('change', function () {
       var f = backup.files[0]; if (!f) return;
-      f.text().then(function (t) { db = L.restoreDb(JSON.parse(t)); save(); toast('백업을 불러왔습니다 — 인증 ' + db.records.length + '건.'); render(); }).catch(function (e) { toast('불러오지 못했습니다: ' + e.message, true); });
+      f.text().then(function (t) {
+        var o = JSON.parse(t), had = allPdfIds();
+        var next = L.restoreDb(o);
+        return P.importAll(o && o.pdfs).then(function (n) {
+          // 백업에 없는 PDF 는 이 브라우저에 있으면 그대로 씁니다. 새 데이터가 가리키지 않는 옛 PDF 는 지웁니다
+          var keep = {}; db = next; allPdfIds().forEach(function (id) { keep[id] = 1; });
+          P.del(had.filter(function (id) { return !keep[id]; }));
+          save();
+          var miss = o && o.pdfsOmitted ? ' · PDF ' + o.pdfsOmitted + '장은 백업에 없음(이 브라우저에 있으면 그대로 보임)' : '';
+          toast('백업을 불러왔습니다 — 인증 ' + db.records.length + '건' + (n ? ' · PDF ' + n + '장' : '') + miss + '.');
+          render();
+        });
+      }).catch(function (e) { toast('불러오지 못했습니다: ' + e.message, true); });
     });
     return [
       pageHead('설정', '설정', '리드타임·알림 시점·부서 메일·AI 연결. 바꾸면 모든 화면에 바로 반영됩니다.'),
@@ -802,8 +1070,10 @@
       AIP.settingsCard({ toast: toast, onChange: render }),
       h('section', { class: 'card' }, h('h2', null, '백업 · 불러오기'),
         h('p', { class: 'note' }, '데이터는 이 브라우저에만 있습니다. 다른 PC 로 옮기거나 지우기 전에 JSON 백업을 받아 두세요(AI 키는 백업에 들어가지 않습니다).'),
+        h('p', { class: 'note' }, '인증서 PDF ' + pdfCount.n + '장(' + P.fmt(pdfCount.bytes) + ') — 「PDF 포함」은 PDF 를 글자(base64)로 넣어 파일이 약 ' + P.fmt(Math.round(pdfCount.bytes * 1.37) + 4096) + ' 커집니다. 「PDF 빼고」는 관리대장·이력만 담고, 불러온 브라우저에 같은 PDF 가 없으면 「PDF 를 찾지 못했습니다」로 나옵니다.'),
         h('div', { class: 'btn-row' },
-          h('button', { type: 'button', class: 'btn', onclick: function () { download('인증관리_백업_' + L.localToday() + '.json', new Blob([JSON.stringify(db)], { type: 'application/json' })); } }, 'JSON 백업 내려받기'),
+          h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { backupJson(true); } }, 'JSON 백업(PDF 포함)'),
+          h('button', { type: 'button', class: 'btn', onclick: function () { backupJson(false); } }, 'JSON 백업(PDF 빼고)'),
           h('label', { class: 'btn' }, 'JSON 백업 불러오기', backup)))
     ];
   }
@@ -814,6 +1084,7 @@
     { id: 'dash', no: '①', t: '대시보드', s: '상태 신호·할 일', fn: pageDash },
     { id: 'gantt', no: '②', t: '갱신 타임라인', s: '만료일 역산 간트', fn: pageGantt },
     { id: 'ledger', no: '③', t: '관리대장', s: '진행 단계·배포일', fn: pageLedger },
+    { id: 'models', no: '③-2', t: '모델별 이력', s: '모델-형식 묶음·PDF', fn: pageModels },
     { id: 'alert', no: '④', t: '알림', s: '오늘 연락할 사람·메일', fn: pageAlert },
     { id: 'flow', no: '⑤', t: '업무흐름 · R/R', s: '단계표 → 흐름도', fn: pageFlow },
     { id: 'compare', no: '⑥', t: '인증서 비교', s: '이전/신규·AI 요약', fn: pageCompare },
@@ -830,16 +1101,20 @@
     var chip = document.getElementById('dataChip');
     if (db.records.length) {
       var sm = L.summary(db.records, settings(), today());
-      chip.textContent = '인증 ' + db.records.length + '건 · 기준일 ' + today() + ' · 살펴볼 것 ' + sm.attention.length + '건';
+      chip.textContent = '운영 중 인증 ' + sm.running + '건' + (sm.count.inactive ? ' · 중지·종료 ' + sm.count.inactive + '건' : '') + ' · 기준일 ' + today() + ' · 살펴볼 것 ' + sm.attention.length + '건';
     } else chip.textContent = '데이터 없음';
     var b = document.getElementById('sampleBanner');
     b.hidden = !db.sample;
-    b.textContent = '지금 보시는 것은 가상 샘플입니다(공개 선급 이름 + 지어낸 제품·모델·인증서 번호·담당자, 만료일은 오늘 기준으로 배치). 리드타임·부서도 가상 기본값입니다. 실제 관리대장을 넣으면 샘플은 지워집니다.';
+    b.textContent = '지금 보시는 것은 가상 샘플입니다(공개 선급 이름 + 지어낸 제품·모델·인증서 번호·담당자·이력·PDF, 만료일은 오늘 기준으로 배치). 리드타임·부서도 가상 기본값입니다. 실제 관리대장을 넣으면 샘플은 지워집니다.';
     main.innerHTML = '';
     add(main, p.fn());
     document.title = p.t + ' — 인증 갱신 관리';
     save();
   }
-  window.addEventListener('hashchange', function () { render(); main.focus(); window.scrollTo(0, 0); });
+  window.addEventListener('hashchange', function () {
+    closePdf(); render(); main.focus(); window.scrollTo(0, 0);
+    var g = location.hash.split('?g=')[1];
+    if (g != null) { var el = document.getElementById('g-' + (decodeURIComponent(g) || 'none')); if (el) el.scrollIntoView(); }
+  });
   render();
 })();

@@ -92,7 +92,8 @@ test('다음 주기로 넘기기 — 이전 번호·날짜는 이력에, 단계�
   const r = { body: 'DNV', kind: 'TA', certNo: 'TA-1', issued: '2022-01-10', expires: '2027-01-09', stage: 'done', distributed: '2026-12-01', history: [] };
   const n = L.renewRecord(r, { certNo: 'TA-9', issued: '2026-12-20', expires: '2031-12-19' }, '2026-12-21');
   assert.equal(n.certNo, 'TA-9'); assert.equal(n.expires, '2031-12-19'); assert.equal(n.stage, 'none'); assert.equal(n.distributed, '');
-  assert.deepEqual(n.history[0], { certNo: 'TA-1', issued: '2022-01-10', expires: '2027-01-09', applied: '', distributed: '2026-12-01', closed: '2026-12-21' });
+  const h0 = n.history[0];
+  assert.deepEqual([h0.certNo, h0.issued, h0.expires, h0.applied, h0.distributed, h0.closed, h0.state, h0.src], ['TA-1', '2022-01-10', '2027-01-09', '', '2026-12-01', '2026-12-21', 'renewed', 'renew']);
   assert.equal(r.stage, 'done', '원본은 그대로');
   assert.throws(() => L.renewRecord(r, { expires: '2026-01-01' }, T), /뒤여야/);
 });
@@ -301,7 +302,7 @@ test('샘플 알림 11건, 품질 메일에 전부, 영업 메일은 만료·임
 test('관리대장 내보내기 표 — 머리와 칸 수가 같고 계획 날짜가 들어감', () => {
   const rows = L.ledgerRows(parsed.records, S, T);
   assert.equal(rows.length, 22); rows.forEach(r => assert.equal(r.length, L.LEDGER_HEAD.length));
-  assert.equal(rows[0][L.LEDGER_HEAD.indexOf('상태')], '임박');
+  assert.equal(rows[0][L.LEDGER_HEAD.indexOf('상태 신호')], '임박');
   assert.equal(rows[0][L.LEDGER_HEAD.indexOf('신청 기한')], L.plan(parsed.records[0], S).applyDate);
 });
 
@@ -317,6 +318,194 @@ test('AI 연결 — 저장 칸 이름이 이 리포 것, 요청 모양', () => {
   assert.equal(E.STORE_KEY, 'data10-12.ai');
   const req = E.buildChatRequest({ baseUrl: 'https://llm.example.com/v1/', model: 'm', apiKey: '' }, E.promptMessages('hi'));
   assert.equal(req.url, 'https://llm.example.com/v1/chat/completions'); assert.equal(req.init.headers.Authorization, undefined);
+});
+
+
+console.log('2차 — 운영 상태 · 모델-형식 묶음 · 이력 · PDF · 옛 저장 옮기기');
+const TODAY2 = '2026-10-27';
+function readBook(aoaLedger, aoaHist) {
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaLedger), '관리대장');
+  if (aoaHist) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaHist), '인증 이력');
+  const back = XLSX.read(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }), { type: 'array', cellDates: true });
+  const sheets = back.SheetNames.map(n => ({ name: n, aoa: XLSX.utils.sheet_to_json(back.Sheets[n], { header: 1, raw: true, defval: null }) }));
+  return sheets;
+}
+// 앱의 가져오기와 같은 순서: 관리대장 시트 고르기 → 이력 시트는 history 로 → 인증은 합치고, 이력 줄은 같은 인증 줄에 붙임
+function importSheets(existing, sheets) {
+  const pick = L.pickSheet(sheets);
+  const main = L.parseSheet(pick.aoa);
+  const hist = sheets.filter(x => x.name !== pick.name && L.isHistorySheet(x.name)).map(x => L.parseSheet(x.aoa, { history: true }));
+  const all = main.records.concat(...hist.map(x => x.records));
+  const m = L.mergeRecords(existing, all.filter(r => !r.isHistory));
+  const a = L.attachHistory(m.records, all.filter(r => r.isHistory));
+  a.records.forEach(L.stripImport);
+  return { pick: pick.name, main, hist, records: a.records, stat: Object.assign({}, m.stat, a.stat) };
+}
+test('「모델-형식」 열 이름 — 모델-형식 · 모델·형식 · 모델/형식 · Model Type 모두 모델·형식 칸으로', () => {
+  ['모델-형식', '모델·형식', '모델/형식', '모델 형식', 'Model Type', '형식(모델)', '모델'].forEach(t => assert.equal(L.matchField(t), 'model', t));
+  ['운영 상태', '인증 상태', '런닝 여부', '이력 상태'].forEach(t => assert.equal(L.matchField(t), 'state', t));
+  assert.equal(L.matchField('중지 사유'), 'stopReason'); assert.equal(L.matchField('폐기 일자'), 'stopDate'); assert.equal(L.matchField('중지일'), 'stopDate');
+});
+test('묶음 키 — 띄어쓰기·대소문자·하이픈 모양이 달라도 같은 키, 빈칸·「-」는 키 없음', () => {
+  const k = L.modelKey('HC-100 계열');
+  assert.equal(k, 'HC100계열');
+  ['hc100계열', ' HC–100  계열 ', 'HC—100 계열', 'HC－100 계열', 'Hc_100계열', 'HC‐100 계열'].forEach(v => assert.equal(L.modelKey(v), k, v));
+  assert.notEqual(L.modelKey('HC-1000 계열'), k);
+  ['', '-', '－', '없음', 'N/A', null].forEach(v => assert.equal(L.modelKey(v), '', String(v)));
+});
+test('운영 상태 글자 — 중지·폐기·만료 종료·갱신됨·운영 중, 진행 단계 칸에서는 분명한 말만', () => {
+  const m = { '중지': 'stopped', '갱신 중단': 'stopped', '보류': 'stopped', '폐기': 'withdrawn', '단종': 'withdrawn', 'Withdrawn': 'withdrawn', '만료 종료': 'lapsed', '미갱신': 'lapsed', '갱신됨': 'renewed', '이전 인증서': 'renewed', '운영 중': 'active', '런닝': 'active', 'Running': 'active', '': '' };
+  Object.keys(m).forEach(t => assert.equal(L.parseState(t), m[t], t));
+  assert.equal(L.parseState('만료', true), '', '진행 단계의 「만료」 는 운영 상태가 아님');
+  assert.equal(L.parseState('중지', true), 'stopped');
+});
+const H2 = ['인증기관', '인증 종류', '제품', '모델-형식', '인증서 번호', '발급일', '만료일', '진행 단계', '운영 상태', '중지 사유', '중지일'];
+const LED2 = [H2,
+  ['DNV', 'Type Approval', '실린더', 'C-1', 'TA-3', '2022-01-10', '2027-01-09', '준비', '운영 중', '', ''],
+  ['DNV', 'Type Approval', '실린더', 'c 1', 'TA-2', '2017-01-10', '2022-01-09', '', '갱신됨', '', ''],            // 같은 줄의 지난 인증서
+  ['BV', 'Type Approval', '실린더', 'C–1', 'TA-9', '2021-03-01', '2026-02-28', '', '중지', '고객 요구 없음', '2025-12-01'],
+  ['KR', 'Type Approval', '밸브', 'V-7', 'TA-5', '2020-01-01', '2025-06-30', '중지', '', '', ''],                 // 운영 상태 칸이 비고 진행 단계에 「중지」
+  ['ABS', 'Type Approval', '밸브', 'V-7', 'TA-6', '2023-01-01', '2028-01-01', '', '', '', '']];
+test('관리대장 줄의 운영 상태 — 중지(사유·중지일), 진행 단계 칸의 「중지」, 「갱신됨」 줄은 이력으로', () => {
+  const p = L.parseSheet(LED2);
+  assert.equal(p.records.length, 5); assert.deepEqual(p.warnings, []);
+  const [a, old, bv, kr, abs] = p.records;
+  assert.equal(a.state, 'active'); assert.equal(old.isHistory, true); assert.equal(old.histState, 'renewed');
+  assert.equal(bv.state, 'stopped'); assert.equal(bv.stopReason, '고객 요구 없음'); assert.equal(bv.stopDate, '2025-12-01'); assert.equal(bv.isHistory, false);
+  assert.equal(kr.state, 'stopped'); assert.equal(kr.stage, 'none'); assert.equal(abs.state, 'active');
+});
+test('중지·종료 인증은 갱신 알림·대시보드 건수·월별 만료에서 빠지고 상태는 「중지」', () => {
+  const r = importSheets([], readBook(LED2)).records;
+  const bv = r.find(x => x.body === 'BV');
+  const st = L.status(bv, S, TODAY2);
+  assert.equal(st.code, 'inactive'); assert.equal(st.label, '중지'); assert.ok(/고객 요구 없음/.test(st.msg)); assert.equal(st.plan, undefined);
+  assert.deepEqual(L.pendingEvents(bv, S, TODAY2), []);
+  const al = L.alerts(r, S, TODAY2);
+  assert.ok(!al.some(a => a.rec.body === 'BV' || a.rec.body === 'KR'), '알림에 중지 인증 없음');
+  const sm = L.summary(r, S, TODAY2);
+  assert.equal(sm.count.inactive, 2); assert.equal(sm.running, 2); assert.equal(sm.count.expired, 0, '만료일이 지난 중지 인증이 「만료」로 세지지 않음');
+  assert.ok(!sm.attention.some(x => x.rec.body === 'KR'));
+  // 되돌리면 알림이 돌아옴
+  const back = L.setState(bv, 'active', '', '', TODAY2);
+  assert.equal(L.status(back, S, TODAY2).code, 'expired'); assert.equal(back.stopReason, '');
+});
+test('이력 붙이기 — 표기가 다른 같은 모델 줄에 붙고, 같은 이력은 한 번만, 붙일 데 없는 줄은 인증 한 건으로', () => {
+  const sheets = readBook(LED2, [['모델-형식', '인증기관', '인증 종류', '인증서 번호', '발급일', '만료일', '이력 상태', '사유'],
+    ['C 1', 'DNV', 'Type Approval', 'TA-1', '2012-01-10', '2017-01-09', '갱신됨', ''],
+    ['C-1', 'DNV', 'Type Approval', 'TA-2', '2017-01-10', '2022-01-09', '갱신됨', ''],      // 관리대장 줄과 같음 → 한 번만
+    ['Z-9', 'LR', 'Type Approval', 'TA-77', '2015-01-01', '2020-01-01', '갱신됨', ''],
+    ['Z-9', 'LR', 'Type Approval', 'TA-78', '2020-01-02', '2025-01-01', '폐기', '모델 단종']]);
+  const r = importSheets([], sheets);
+  assert.equal(r.pick, '관리대장');
+  const dnv = r.records.find(x => x.body === 'DNV');
+  assert.deepEqual(dnv.history.map(x => x.certNo), ['TA-1', 'TA-2']); assert.equal(r.stat.dup, 1);
+  const z = r.records.find(x => x.model === 'Z-9');
+  assert.equal(z.certNo, 'TA-78'); assert.equal(z.state, 'withdrawn'); assert.equal(z.stopReason, '모델 단종'); assert.deepEqual(z.history.map(x => x.certNo), ['TA-77']);
+  assert.ok(r.records.every(x => x.isHistory === undefined && x.histState === undefined), '가져오기 표시는 저장하지 않음');
+  // 같은 파일을 다시 넣어도 이력이 늘지 않음
+  const again = importSheets(r.records, sheets);
+  assert.equal(again.records.length, r.records.length); assert.equal(again.records.find(x => x.body === 'DNV').history.length, 2);
+});
+test('모델-형식 묶음 — 같은 모델의 기관별 인증과 지난 인증서를 최근 것부터, 중지 인증 포함', () => {
+  const r = importSheets([], readBook(LED2)).records;
+  const g = L.groupByModel(r, S, TODAY2);
+  const c1 = g.find(x => x.key === 'C1');
+  assert.equal(c1.records.length, 2); assert.equal(c1.running, 1); assert.equal(c1.stopped, 1); assert.equal(c1.histCount, 1);
+  assert.deepEqual(c1.entries.map(e => e.certNo), ['TA-3', 'TA-9', 'TA-2']);
+  assert.deepEqual(c1.names.sort(), ['C-1', 'C–1']);
+  assert.equal(g.find(x => x.key === 'V7').records.length, 2);
+});
+test('과거 이력 직접 더하기 — 날짜·중복 확인, 이력은 날짜 순, 원본은 그대로', () => {
+  const rec = { body: 'DNV', kind: 'TA', model: 'C-1', certNo: 'TA-3', issued: '2022-01-10', expires: '2027-01-09', history: [] };
+  const n1 = L.addHistory(rec, { certNo: 'TA-2', issued: '2017-01-10', expires: '2022-01-09' });
+  const n2 = L.addHistory(n1, { certNo: 'TA-0', issued: '2007-01-10', expires: '2012-01-09', state: 'stopped', reason: '설계 변경' });
+  assert.deepEqual(n2.history.map(x => x.certNo), ['TA-0', 'TA-2']); assert.equal(n2.history[0].state, 'stopped'); assert.equal(n2.history[1].state, 'renewed');
+  assert.equal(rec.history.length, 0);
+  assert.throws(() => L.addHistory(n2, { certNo: 'TA-2', issued: '2017-01-10', expires: '2022-01-09' }), /이미 있습니다/);
+  assert.throws(() => L.addHistory(n2, { certNo: 'TA-3', issued: '2022-01-10', expires: '2027-01-09' }), /지금 인증서/);
+  assert.throws(() => L.addHistory(n2, { certNo: 'X' }), /발급일이나 만료일/);
+  assert.throws(() => L.addHistory(n2, { certNo: 'X', issued: '2020-01-01', expires: '2019-01-01' }), /늦습니다/);
+});
+test('다음 주기로 넘기면 지금 인증서의 PDF 도 이력으로 내려감', () => {
+  const r = { body: 'DNV', kind: 'TA', certNo: 'TA-1', issued: '2022-01-10', expires: '2027-01-09', stage: 'done', history: [], pdf: { id: 'pdf1', name: 'TA-1.pdf', size: 900 } };
+  const n = L.renewRecord(r, { certNo: 'TA-9', expires: '2031-12-19' }, '2026-12-21');
+  assert.equal(n.pdf, null); assert.equal(n.history[0].pdf.id, 'pdf1');
+});
+test('다시 가져와도 도구에서 정한 운영 상태·사유·PDF 는 지키고, 파일에 운영 상태가 있으면 그것을 따름', () => {
+  const a = L.parseSheet(TINY).records.map(r => (r.state = 'active', r));
+  const stopped = L.setState(a[0], 'stopped', '고객 요구 없음', '2026-10-01', TODAY2); stopped.pdf = { id: 'p9', name: 'x.pdf', size: 1 };
+  const m = L.mergeRecords([stopped, a[1], a[2]], L.parseSheet(TINY).records);
+  assert.equal(m.records[0].state, 'stopped'); assert.equal(m.records[0].stopReason, '고객 요구 없음'); assert.equal(m.records[0].pdf.id, 'p9');
+  const withState = L.parseSheet([H2, ['DNV', 'Type Approval', '실린더', 'C-1', 'TA-1', '2022-01-10', '2027-01-09', '준비', '운영 중', '', '']]).records;
+  const m2 = L.mergeRecords([Object.assign({}, stopped, { model: 'C-1', product: '실린더', key: undefined })].map(r => (r.key = L.recordKey(r), r)), withState);
+  assert.equal(m2.records[0].state, 'active');
+});
+test('옛 저장(1단계 v1)을 그대로 옮김 — 22건·값·상태 신호가 같고, 운영 중·이력 id 가 붙음', () => {
+  // 1단계 화면에서 저장되던 모양: state·pdf 칸 없음, 이력은 { certNo, issued, expires, applied, distributed, closed }
+  const v1 = { v: 1, records: Sample.build(TODAY2).records.map((e, i) => ({ body: e.body, kind: e.kind, product: e.product, model: e.model, certNo: e.certNo, issued: e.issued, expires: e.expires, stage: e.stage, applied: '', leadDays: e.leadDays, owner: '품질', person: '담당', distributed: e.distributed, note: '메모' + i, history: i === 3 ? [{ certNo: 'OLD-1', issued: '2016-01-01', expires: '2021-01-01', applied: '', distributed: '', closed: '2021-01-02' }] : [], key: 'k' + i, id: 'c' + i })),
+    files: [{ name: '내 관리대장.xlsx', sheet: 'Sheet1', rows: 22 }], settings: { urgentDays: 60 }, sample: false };
+  const before = v1.records.map(r => L.status(r, S, TODAY2).code);
+  const raw = JSON.stringify(v1);
+  const db = L.restoreDb(JSON.parse(raw));
+  assert.equal(db.v, 2); assert.equal(db.records.length, 22);
+  db.records.forEach((r, i) => {
+    const o = v1.records[i];
+    ['body', 'kind', 'product', 'model', 'certNo', 'issued', 'expires', 'stage', 'note', 'id', 'key', 'distributed'].forEach(f => assert.equal(r[f], o[f], i + ' ' + f));
+    assert.equal(r.state, 'active'); assert.equal(r.pdf, null);
+  });
+  assert.deepEqual(db.records.map(r => L.status(r, S, TODAY2).code), before, '상태 신호가 옮기기 전과 같음');
+  const h = db.records[3].history[0];
+  assert.equal(h.certNo, 'OLD-1'); assert.equal(h.closed, '2021-01-02'); assert.equal(h.state, 'renewed'); assert.ok(h.id);
+  // 두 번 옮겨도 같음(id 가 바뀌지 않음)
+  const twice = L.restoreDb(JSON.parse(JSON.stringify(db)));
+  assert.equal(twice.records[3].history[0].id, h.id); assert.deepEqual(twice.records.map(r => r.state), db.records.map(r => r.state));
+});
+test('가상 샘플(2차) — 관리대장 22건(운영 중) + 이력 시트 → 25건(중지·종료 3), 지난 인증서 7줄, 운영 중 분포는 1단계와 같음', () => {
+  const sb = Sample.build(TODAY2);
+  const r = importSheets([], readBook(sb.aoa, sb.histAoa));
+  assert.equal(r.main.records.length, 22); assert.equal(r.hist[0].records.length, 10); assert.deepEqual(r.hist[0].warnings, []);
+  assert.equal(r.records.length, 25); assert.equal(r.stat.created, 3); assert.equal(r.stat.attached, 7);
+  const sm = L.summary(r.records, S, TODAY2);
+  assert.equal(sm.running, 22); assert.equal(sm.count.inactive, 3);
+  assert.deepEqual([sm.count.expired, sm.count.late, sm.count.urgent, sm.count.distribute, sm.count.active, sm.count.soon, sm.count.ok, sm.count.done], [2, 2, 3, 1, 4, 1, 8, 1]);
+  const g = L.groupByModel(r.records, S, TODAY2);
+  const hc = g.find(x => x.key === 'HC100계열'), dv = g.find(x => x.key === 'DV20'), gp = g.find(x => x.key === 'GP25');
+  assert.equal(hc.records.length, 2); assert.equal(hc.stopped, 1); assert.equal(hc.histCount, 3); assert.ok(hc.names.includes('hc-100계열'));
+  assert.equal(dv.records.length, 2); assert.equal(dv.stopped, 1);
+  assert.equal(gp.running, 0); assert.equal(gp.worst, null); assert.equal(gp.records[0].state, 'withdrawn');
+  // 지난 인증서는 만료일이 이어짐(다음 인증서 발급 전날 만료)
+  const dnv = r.records.find(x => x.model === 'HC-100 계열' && x.body === 'DNV');
+  assert.equal(L.addDays(dnv.history[1].expires, 1), dnv.issued);
+  // PDF 6장 — 붙일 줄이 모두 있음
+  assert.equal(sb.pdfs.length, 6);
+  sb.pdfs.forEach(p => {
+    const rec = r.records.find(x => L.lineKey(x) === L.lineKey(p));
+    assert.ok(rec && (rec.certNo === p.certNo || rec.history.some(h => h.certNo === p.certNo)), p.name);
+  });
+});
+test('샘플 PDF — %PDF 머리, xref 위치가 맞고, 한글 없이(글꼴 Helvetica) 인증서 번호가 글자층에', () => {
+  const sb = Sample.build(TODAY2), t = Sample.pdfString(sb.pdfs[0].text);
+  assert.ok(t.startsWith('%PDF-1.4')); assert.ok(t.trim().endsWith('%%EOF')); assert.ok(!/[^\x00-\x7f]/.test(t));
+  const xref = Number(/startxref\n(\d+)/.exec(t)[1]); assert.equal(t.slice(xref, xref + 4), 'xref');
+  const offs = [...t.matchAll(/^(\d{10}) 00000 n $/gm)].map(m => Number(m[1]));
+  offs.forEach((o, i) => assert.equal(t.slice(o, o + String(i + 1).length + 6), (i + 1) + ' 0 obj'));
+  assert.ok(t.includes(sb.pdfs[0].certNo)); assert.ok(t.includes('HC-100 series'));
+  assert.equal(Sample.pdfBytes('x')[0], 37);
+});
+test('내보낸 관리대장 엑셀(관리대장 + 인증 이력)을 그대로 다시 넣어도 같음 — 운영 상태·이력·묶음', () => {
+  const sb = Sample.build(TODAY2), r = importSheets([], readBook(sb.aoa, sb.histAoa)).records;
+  const back = importSheets([], readBook([L.LEDGER_HEAD].concat(L.ledgerRows(r, S, TODAY2)), [L.HISTORY_HEAD].concat(L.historyRows(r))));
+  assert.deepEqual(back.main.det.warnings, []);
+  assert.equal(back.records.length, 25);
+  const key = x => L.lineKey(x) + '|' + x.certNo;
+  const A = Object.fromEntries(r.map(x => [key(x), x])), B = Object.fromEntries(back.records.map(x => [key(x), x]));
+  assert.deepEqual(Object.keys(B).sort(), Object.keys(A).sort());
+  Object.keys(A).forEach(k => {
+    assert.equal(B[k].state, A[k].state, k); assert.equal(B[k].stopReason, A[k].stopReason, k); assert.equal(B[k].stage, A[k].stage, k);
+    assert.equal(B[k].applied, A[k].applied, k + ' 신청일(계획 「신청 기한」 열이 아님)');
+    assert.deepEqual(B[k].history.map(h => h.certNo + h.state), A[k].history.map(h => h.certNo + h.state), k);
+  });
 });
 
 console.log('\n' + passed + '개 통과' + (process.exitCode ? ' — 실패 있음' : ''));
