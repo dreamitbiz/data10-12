@@ -10,6 +10,9 @@
   else root.CTLogic = factory();
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
+  /* 판(版) — index.html 의 ?v= · app.js 의 APP_VERSION 과 같아야 합니다(scripts/bump-version.mjs 로 함께 올림).
+     브라우저가 옛 logic.js 와 새 app.js 를 섞어 쓰면 app.js 가 이 값을 보고 계산을 멈춥니다. */
+  var VERSION = '2026-10-27.1';
 
   /* ── 1. 글자·날짜 ─────────────────────────────────────────── */
   function str(v) { return v == null ? '' : String(v).trim(); }
@@ -1001,6 +1004,7 @@
   }
 
   return {
+    VERSION: VERSION,
     str: str, norm: norm, toISO: toISO, isAmbiguousDate: isAmbiguousDate, addDays: addDays, addYears: addYears, daysBetween: daysBetween, localToday: localToday, dLabel: dLabel, colName: colName,
     FIELDS: FIELDS, FIELD_BY_ID: FIELD_BY_ID, matchField: matchField, detectColumns: detectColumns, parseSheet: parseSheet, pickSheet: pickSheet, headerSignature: headerSignature,
     STATES: STATES, HIST_STATES: HIST_STATES, stateLabel: stateLabel, isRunning: isRunning, parseState: parseState, modelKey: modelKey, lineKey: lineKey, histKey: histKey,
