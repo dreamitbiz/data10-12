@@ -209,7 +209,8 @@ window.AUTH_CONFIG = {
       },
       "image": "images/start-hero.jpg",
       "imageMode": "banner",
-      "imageAlt": "인증서 관리 — Parker"
+      "imageAlt": "인증서 관리 — Parker",
+      "heroMode": "design"
     }
   }
 };
